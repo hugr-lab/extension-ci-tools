@@ -1,4 +1,4 @@
 # DuckDB commit the kista SDK is tested against (full hash; the tag is informational): the same as
 # kista's e2e/DUCKDB_PIN.
-DUCKDB_COMMIT=d54cbbe3df17e8e5ce68312f483b4155836112aa
-DUCKDB_TAG=v2.0.0
+DUCKDB_COMMIT=8d78114e90a53823803660bf821f6073ac87da8c
+DUCKDB_TAG=v2.0.1
