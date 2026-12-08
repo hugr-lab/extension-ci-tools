@@ -473,8 +473,8 @@ class Test(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_check(self):
-        # a key of the tenant (kista spec 0053 phase 5a-3): kista names the tenant's source and this key;
-        # no grant is looked for, whatever the name
+        # a key of the tenant (kista spec 0053 phase 5a-3): kista names the tenant given, its own source
+        # and this key; no grant is looked for, whatever the name
         for args in [(), ("--name", "myext")]:
             Fake.signed = []
             code, out, err = self.check_main(*args)
@@ -483,24 +483,35 @@ class Test(unittest.TestCase):
             self.verify(*Fake.signed[0])
             self.assertIn('"source": "tenant:acme"', out)
             self.assertEqual(err, "the key publishes as tenant:acme\n")
-        # kista names another key, no key, or no tenant's source: refused
-        for whoami, says in [(dict(tenant_whoami("SHA256:other")), "kista names the key SHA256:other, not this one (%s)"
+        # kista names another key, a malformed one, another tenant, or a source other than the tenant's
+        # own: refused
+        me = tenant_whoami(self.fingerprint)
+        for whoami, says in [(tenant_whoami("SHA256:other"), "kista names the key SHA256:other, not this one (%s)"
                               % self.fingerprint),
-                             (dict(tenant_whoami(self.fingerprint), key=None), "kista names the key None, not this one"),
-                             (dict(tenant_whoami(self.fingerprint), key="k1"), "kista names the key None, not this one"),
-                             (dict(tenant_whoami(self.fingerprint), source="publisher:ci"), "kista names no tenant's source"),
-                             ({k: v for k, v in tenant_whoami(self.fingerprint).items() if k != "source"},
-                              "kista names no tenant's source")]:
+                             (dict(me, key={}), "kista names the key None, not this one"),
+                             (dict(me, key=None), "kista's answer names no key"),
+                             (dict(me, key="k1"), "kista's answer names no key"),
+                             (dict(me, key=["k1"]), "kista's answer names no key"),
+                             (dict(me, tenant="other", source="tenant:other"), "kista names the tenant other, not acme"),
+                             ({k: v for k, v in me.items() if k != "tenant"}, "kista names the tenant None, not acme"),
+                             (dict(me, source="publisher:ci"), "kista names the source publisher:ci, not the tenant's own "
+                              "(tenant:acme)"),
+                             (dict(me, source="tenant:other"), "kista names the source tenant:other, not the tenant's own"),
+                             (dict(me, source="tenant:acme2"), "kista names the source tenant:acme2, not the tenant's own"),
+                             ({k: v for k, v in me.items() if k != "source"}, "kista names the source None, not the tenant's "
+                              "own")]:
             Fake.whoami = whoami
             code, out, err = self.check_main()
             self.assertEqual((code, out), (1, ""), whoami)
             self.assertIn(says, err)
+            self.assertNotIn("Traceback", err)
         # a key kista does not know (or an expired one, or a skewed clock): one request, the answer named
         Fake.answers, Fake.requests = [401], []
         code, _, err = self.check_main()
         self.assertEqual((code, len(Fake.requests)), (1, 1))
         self.assertIn("whoami: kista answered 401 (the key is not one of the tenant's publisher keys, or it expired, or this "
-                      "clock is more than five minutes from kista's: kista's answer names the key it found and its clock)", err)
+                      "clock is more than five minutes from kista's: kista's answer names the key the request is signed by "
+                      "and kista's clock)", err)
         # a tenant kista does not know
         Fake.answers = [404]
         code, _, err = self.check_main()
@@ -527,6 +538,25 @@ class Test(unittest.TestCase):
         # a whoami naming no publisher passes on its grant, naming no source
         Fake.whoami = {"grants": [{"verbs": ["publish"]}]}
         self.assertEqual(self.check_main()[::2], (0, ""))
+        # malformed grants: a non-list refused, entries that are not grants skipped (never a traceback)
+        for grants in ("publish", {"verbs": ["publish"]}, 7):
+            Fake.whoami = publisher_whoami(grants=())
+            Fake.whoami["grants"] = grants
+            code, out, err = self.check_main()
+            self.assertEqual((code, out), (1, ""), grants)
+            self.assertIn("whoami: kista's grants are not a list", err)
+            self.assertNotIn("Traceback", err)
+        for grants, want in [(["publish", 7, None, {"verbs": ["publish"]}], 0), (["publish", 7, None], 1),
+                             ([{"verbs": "publish"}], 1), ([{"verbs": None}], 1)]:
+            Fake.whoami = publisher_whoami(grants=grants)
+            code, _, err = self.check_main()
+            self.assertEqual(code, want, grants)
+            self.assertNotIn("Traceback", err)
+        # malformed publishers: refused when an entry's source is wanted, never a traceback
+        self.assertRaisesRegex(kista_publish.Refused, "kista's publishers are not a list", kista_publish.source_of,
+                               '{"publishers": 7}')
+        self.assertRaisesRegex(kista_publish.Refused, "the key names no publisher", kista_publish.source_of,
+                               '{"publishers": ["ci", 7, null]}')
 
     def test_channel_removed(self):
         # --channel and --catalogue are gone (kista's spec 0053 phase 4d removed the channel's route):
@@ -570,7 +600,8 @@ class Test(unittest.TestCase):
             self.assertIn("kista answered %d" % status, said[status])
         # a key kista does not take: which, told apart by kista's answer
         self.assertIn("kista answered 401 (the key is not one of the tenant's publisher keys, or it expired, or this clock is "
-                      "more than five minutes from kista's: kista's answer names the key it found and its clock; --check "
+                      "more than five minutes from kista's: kista's answer names the key the request is signed by and "
+                      "kista's clock; --check "
                       "tests it)", said[401])
         # a key publishes any name of its tenant: a 404 is the tenant, or the route; a kista before its
         # spec 0053 phase 5a-3 also answers it to a publisher without a publish grant
@@ -641,20 +672,23 @@ class Test(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("| already published; placed in no channel yet |", summary)
         note = ("Placed in no channel yet: a channel's delay, a manual rule or follow, or a DuckDB version the channel does "
-                "not serve keeps a build out; or no channel takes tenant:acme's builds, and a tenant administrator makes one "
-                "follow them (`kista admin channel follow acme/<channel> tenant:acme`) or names the source in a rule of the "
+                "not serve keeps a build out; or no channel takes the builds of tenant:acme, and a tenant administrator makes "
+                "one follow it (`kista admin channel follow acme/<channel> tenant:acme`) or names it in a rule of the "
                 "extension.")
         self.assertIn("\n" + note + "\n", summary)
         self.assertIn(note + "\n", self.stdout)
-        # an answer naming no source, and no metadata to read whoami for: the tenant's own source
+        # an answer naming no source, and no metadata to read whoami for: no source is guessed
         Fake.build, Fake.answers, Fake.requests = {"state": "available", "placed": []}, [200], []
         code, summary = self.run_main(paths[0])
         self.assertEqual((code, len(Fake.requests)), (0, 1))
-        self.assertIn("\n" + note + "\n", summary)
+        self.assertIn("or no channel takes the builds of the key's source (`--check` names it), and a tenant administrator "
+                      "makes one follow it (`kista admin channel follow acme/<channel> <source>`) or names it in a rule of the "
+                      "extension.", summary)
+        self.assertNotIn("tenant:acme", summary)
         # a kista before its spec 0053 phase 5a-3 names the publisher's source: the note follows it
         Fake.build = {"state": "available", "source": "publisher:ci", "placed": []}
         code, summary = self.run_main(paths[0])
-        self.assertIn("or no channel takes publisher:ci's builds, and a tenant administrator makes one follow them (`kista "
+        self.assertIn("or no channel takes the builds of publisher:ci, and a tenant administrator makes one follow it (`kista "
                       "admin channel follow acme/<channel> publisher:ci`)", summary)
         # left out of the answer: kista's placement pass places it; said once for the run
         Fake.build = {"state": "available", "source": "tenant:acme"}
@@ -669,23 +703,25 @@ class Test(unittest.TestCase):
         Fake.build, Fake.whoami = {"state": "available", "placed": []}, publisher_whoami()
         code, summary = self.run_main(paths[0], extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 0, summary)
-        self.assertIn("or no channel takes publisher:ci's builds", summary)
+        self.assertIn("or no channel takes the builds of publisher:ci", summary)
         self.assertIn("`kista admin channel follow acme/<channel> publisher:ci`", summary)
         # an answer that is not the build's: nothing is made of it
         self.assertEqual(kista_publish.build_answer("[]"), ("", "", None, ""))
         self.assertEqual(kista_publish.build_answer('{"placed": "prod", "source": 7, "revoked_at": 1}'), ("", "", None, ""))
 
     def test_revoked(self):
-        # a build kista revoked (its key removed with its held builds purged, after it was placed)
-        # answers again, placed nowhere: no channel takes it again, and the run fails
+        # a build kista revoked (its key removed with -purge-held: builds no release holds were purged,
+        # placed ones kept, revoked) answers again, placed nowhere: no channel takes it again, and the
+        # run fails
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
         Fake.build = {"state": "available", "source": "tenant:acme", "placed": [], "revoked_at": "2026-12-01T10:00:00Z"}
         Fake.answers = [200, 200, 200]  # whoami, the entry's limits, the publication
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 1)
-        self.assertIn("| myext | 1.2.0 | linux_amd64 | failed: myext 1.2.0 linux_amd64: revoked (2026-12-01T10:00:00Z): no channel "
-                      "takes it again; publish a new version |", summary)
+        self.assertIn("| myext | 1.2.0 | linux_amd64 | failed: myext 1.2.0 linux_amd64: revoked (2026-12-01T10:00:00Z; its key "
+                      "was removed with -purge-held after it was placed): no channel takes it again; publish a new version |",
+                      summary)
         self.assertIn("not set: no build of myext was published", summary)
         self.assertEqual(Fake.puts, [])
         self.assertNotIn("Placed in no channel yet", summary)
@@ -977,6 +1013,19 @@ class Test(unittest.TestCase):
             self.assertEqual((code, [path for path, *_ in Fake.requests]), (1, [W]), source)
             self.assertIn("whoami: kista's source is not a source's name", err.getvalue())
         self.assertEqual(kista_publish.source_of(json.dumps(tenant_whoami(self.fingerprint))), "tenant:acme")
+
+    def test_metadata_source_from_the_answer(self):
+        # the publication's answer names the source its build landed in: the entry written is that one,
+        # even when whoami (read before the uploads, for the limits) named another
+        p = os.path.join(self.dir, "myext.duckdb_extension")
+        extension(p)
+        W, B = "/api/v1/tenants/acme/whoami", "/api/v1/tenants/acme/catalogue/extensions/myext/builds"
+        M = "/api/v1/tenants/acme/catalogue/%s/extensions/myext/meta"
+        Fake.build = {"state": "available", "source": "tenant:landed", "placed": []}
+        code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
+        self.assertEqual(code, 0, summary)
+        self.assertEqual([path for path, *_ in Fake.requests], [W, M % "tenant:acme", B] + [M % "tenant:landed"] * 2)
+        self.assertIn("or no channel takes the builds of tenant:landed", summary)
 
     def test_metadata_source_older_kista(self):
         # a kista before its spec 0053 phase 5a-3: the entry is the key's publisher's, publisher:<name>

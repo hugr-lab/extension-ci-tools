@@ -12,10 +12,15 @@
 #     secrets: {KISTA_PUBLISHER_KEY: '${{ secrets.KISTA_PUBLISHER_KEY }}'}
 #
 # Each request is signed with one of the tenant's publisher keys, an SSH key whose public half is
-# registered on the tenant in kista (kista admin tenant publisher-key add). Each built file goes into
-# the tenant's catalogue as it is, as the tenant's own source (tenant:<tenant>); kista checks it, and
-# the channels that follow that source (kista admin channel follow <tenant>/<channel> tenant:<tenant>)
-# or name it in a rule of the extension place it, each signing it with its own key. The job summary
+# registered on the tenant in kista (kista admin tenant publisher-key add). A key holds no grant: it
+# publishes any name of the tenant, sets the tenant's catalogue entries, and attaches documents (an
+# SBOM, provenance) to bodies the tenant published, nothing else. Every key of the tenant publishes
+# every name of the tenant: a production channel follows tenant:<tenant> in manual mode (or with a
+# delay, kista admin channel hold), and auto is for development or staging channels; separate
+# tenants for separate trust boundaries remain an option. Each built file goes into the tenant's
+# catalogue as it is, as the tenant's own source (tenant:<tenant>); kista checks it, and the channels
+# that follow that source (kista admin channel follow <tenant>/<channel> tenant:<tenant>) or name it
+# in a rule of the extension place it, each signing it with its own key. The job summary
 # shows where each build was placed. entry_summary and icon (a PNG in the calling repository) set the
 # catalogue entry's summary and icon after its builds. wasm builds are skipped while kista does not
 # take them. Keep the key an environment secret behind the environment's protection rules

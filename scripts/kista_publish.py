@@ -35,14 +35,17 @@ before spec 0050, a dry run).
 
 Each request is signed with one of the tenant's publisher keys, an SSH key (kista specs 0023 and
 0053), from the environment variable --key-env names: the private key itself, its base64, or a file
-holding it. A key holds no grant: it publishes any name of its tenant and sets its tenant's entries,
-nothing else. The key is written to a private file of its own (mode 0600, LF endings, a final
-newline: CI secret stores strip them, and ssh-keygen then fails), removed at the end, and never
-printed. The request carries Kista-Statement (the method, the path and query, the body's SHA-256
-and the time) and Kista-Signature (ssh-keygen -Y sign -n kista-request@v1 over it); a retry signs
-again. --check signs a whoami instead, to test the key (kista names the tenant's source and the key,
-which must be this one) and name the source it publishes as; --dry-run prints the statements and
-the key's fingerprint, sending nothing.
+holding it. A key holds no grant: it publishes any name of its tenant, sets its tenant's entries,
+and attaches documents (an SBOM, provenance) to bodies the tenant published, nothing else. Every key
+of the tenant publishes every name of the tenant: a production channel follows tenant:<t> in manual
+mode (or with a delay, kista admin channel hold), and auto is for development or staging channels;
+separate tenants for separate trust boundaries remain an option. The key is written to a private
+file of its own (mode 0600, LF endings, a final newline: CI secret stores strip them, and ssh-keygen
+then fails), removed at the end, and never printed. The request carries Kista-Statement (the method,
+the path and query, the body's SHA-256 and the time) and Kista-Signature (ssh-keygen -Y sign -n
+kista-request@v1 over it); a retry signs again. --check signs a whoami instead, to test the key
+(kista names the tenant given, its own source and this key) and name the source it publishes as;
+--dry-run prints the statements and the key's fingerprint, sending nothing.
 
 A kista before its spec 0053 phase 5a-3 has publishers: a key is a publisher's, whose builds are
 publisher:<name>, and its whoami names the publisher and its grants. The script still works with
@@ -107,9 +110,10 @@ STALE_TRIES = 20  # and at most so many tries (a write of the same second waits 
 KEPT_META = ("docs", "homepage", "repository", "license")
 TENANT = "tenant:"  # the tenant's own source, as kista names it: tenant:<name> (kista spec 0053 phase 5a-3)
 PUBLISHER = "publisher:"  # a publisher's source in a kista before it: publisher:<name>
-# what a signed request's 401 means (kista spec 0023); kista's answer names the key it found and its clock
+# what a signed request's 401 means (kista spec 0023); kista's answer names the key the request is
+# signed by and kista's clock
 UNAUTHORIZED = ("the key is not one of the tenant's publisher keys, or it expired, or this clock is more than five "
-                "minutes from kista's: kista's answer names the key it found and its clock")
+                "minutes from kista's: kista's answer names the key the request is signed by and kista's clock")
 
 
 class Refused(Exception):
@@ -408,10 +412,10 @@ def publish(base, tenant, visibility, signer, path, sleep=None):
                 if r.status in (200, 201):
                     note, source, placed, revoked = build_answer(r.read(100000).decode("utf-8", "replace"))
                     if revoked:
-                        # its key removed with its held builds purged, after it was placed: kista
-                        # answers the build again, and places it nowhere
-                        raise Refused(f"{name} {version} {platform}: revoked ({revoked}): no channel takes it again; "
-                                      "publish a new version")
+                        # its key removed with -purge-held: builds no release holds were purged, placed
+                        # ones kept, revoked; kista answers the build again, and places it nowhere
+                        raise Refused(f"{name} {version} {platform}: revoked ({revoked}; its key was removed with "
+                                      "-purge-held after it was placed): no channel takes it again; publish a new version")
                     return ("published" if r.status == 201 else "already published") + note, source, placed
                 raise Refused(f"{name} {version} {platform}: kista answered {r.status}")
         except urllib.error.HTTPError as e:
@@ -518,27 +522,36 @@ def publishes(g, name):
     extension (name, when given) into the catalogue: a grant without a channel. An extension group's
     grant is taken as it is (its members are not shown); a grant of another package type does not
     reach an extension (whoami shows a nameless grant's type when it is not every type:
-    duckdb_extension reaches every extension)."""
-    return ("publish" in (g.get("verbs") or []) and (g.get("package_type") or "") in ("", "duckdb_extension")
+    duckdb_extension reaches every extension). Anything but a grant object reaches nothing."""
+    if not isinstance(g, dict) or not isinstance(g.get("verbs"), list):
+        return False
+    return ("publish" in g["verbs"] and (g.get("package_type") or "") in ("", "duckdb_extension")
             and not g.get("channel") and (not name or (g.get("extension") or "") in ("", name)))
 
 
 def check(base, tenant, signer, name=None):
-    """A signed whoami. kista's answer for a key (its spec 0053 phase 5a-3) names the tenant's source
-    and the key, which must be this one: a key holds no grant and publishes any name. An answer
-    without the key is a kista before it, whose key is a publisher's: the publisher needs a publish
-    grant without a channel (with a name, one reaching that extension). Returns whoami's text."""
+    """A signed whoami. kista's answer for a key (its spec 0053 phase 5a-3) names the tenant, which
+    must be the one given, its own source, tenant:<tenant>, and the key, which must be this one: a
+    key holds no grant and publishes any name. An answer without the key is a kista before it, whose
+    key is a publisher's: the publisher needs a publish grant without a channel (with a name, one
+    reaching that extension). Returns whoami's text."""
     text = whoami(base, tenant, signer)
     w = parsed(text)
     if "key" in w:
-        source, key = w.get("source"), w.get("key")
-        fingerprint = key.get("fingerprint") if isinstance(key, dict) else None
-        if not isinstance(source, str) or not source.startswith(TENANT):
-            raise Refused(f"whoami: kista names no tenant's source for the key: {text}")
-        if fingerprint != signer.fingerprint:
-            raise Refused(f"whoami: kista names the key {fingerprint}, not this one ({signer.fingerprint}): {text}")
+        key, who = w["key"], w.get("tenant")
+        if not isinstance(key, dict):
+            raise Refused(f"whoami: kista's answer names no key: {text}")
+        if who != tenant:
+            raise Refused(f"whoami: kista names the tenant {who}, not {tenant}: {text}")
+        if w.get("source") != TENANT + tenant:
+            raise Refused(f"whoami: kista names the source {w.get('source')}, not the tenant's own ({TENANT + tenant}): {text}")
+        if key.get("fingerprint") != signer.fingerprint:
+            raise Refused(f"whoami: kista names the key {key.get('fingerprint')}, not this one ({signer.fingerprint}): {text}")
         return text
-    if not any(publishes(g, name) for g in w.get("grants") or []):
+    grants = w.get("grants")
+    if grants is not None and not isinstance(grants, list):
+        raise Refused(f"whoami: kista's grants are not a list: {text}")
+    if not any(publishes(g, name) for g in grants or []):
         what = f" on {name}" if name else ""
         raise Refused(f"whoami: the publisher holds no publish grant{what} without a channel, which the catalogue needs "
                       f"(a grant on a channel does not reach it): {text}")
@@ -554,7 +567,10 @@ def source_of(text):
         if not isinstance(w["source"], str) or not w["source"]:
             raise Refused("whoami: kista's source is not a source's name, so the key's catalogue entries cannot be named")
         return w["source"]
-    names = {p["publisher"] for p in w.get("publishers") or []
+    publishers = w.get("publishers")
+    if publishers is not None and not isinstance(publishers, list):
+        raise Refused("whoami: kista's publishers are not a list, so the key's catalogue entries cannot be named")
+    names = {p["publisher"] for p in publishers or []
              if isinstance(p, dict) and isinstance(p.get("publisher"), str) and p["publisher"]}
     if len(names) != 1:
         raise Refused("whoami: the key names %s, so its catalogue entries cannot be named"
@@ -873,14 +889,14 @@ def main(argv=None):
                     failed = True
                     rows.append((name, "", "metadata", f"failed: {e}"))
         if unplaced:
-            # built last, naming the source the answers (or whoami, for the metadata) named, else the
-            # tenant's own; the notes are Markdown too (the job summary): a <word> outside backticks
-            # would vanish there
-            src = source or TENANT + a.tenant
+            # built last, naming the source the answers (or whoami, for the metadata) named; neither
+            # named, no source is guessed. The notes are Markdown too (the job summary): a <word>
+            # outside backticks would vanish there
+            whose = source or "the key's source (`--check` names it)"
             notes.append("Placed in no channel yet: a channel's delay, a manual rule or follow, or a DuckDB version the "
-                         f"channel does not serve keeps a build out; or no channel takes {src}'s builds, and a tenant "
-                         f"administrator makes one follow them (`kista admin channel follow {a.tenant}/<channel> {src}`) "
-                         "or names the source in a rule of the extension.")
+                         f"channel does not serve keeps a build out; or no channel takes the builds of {whose}, and a "
+                         f"tenant administrator makes one follow it (`kista admin channel follow {a.tenant}/<channel> "
+                         f"{source or '<source>'}`) or names it in a rule of the extension.")
         if unanswered:
             notes.append("kista answered without the placements (a placement failed, or they could not be read): its "
                          "placement pass places the builds shortly.")

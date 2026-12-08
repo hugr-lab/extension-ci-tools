@@ -118,15 +118,20 @@ jobs:
 tenant's own source, `tenant:<tenant>`. It names no channel: the channels decide. kista's
 administrator (a tenant administrator, or the server's with the CLI), once:
 - registers the key's public half on the tenant (**The publisher key**, below). A key holds no
-  grant: it publishes any name into the tenant's catalogue and sets the tenant's catalogue entries,
-  nothing else;
+  grant: it publishes any name into the tenant's catalogue, sets the tenant's catalogue entries,
+  and attaches documents (an SBOM, provenance) to bodies the tenant published, nothing else;
 - makes each channel that should take the tenant's builds follow its source (`auto`, or `manual` to
   place each version by hand), or names the source in a rule of the extension.
 
 ```text
 kista admin tenant publisher-key add <tenant> publisher_key.pub -expires 365d
-kista admin channel follow <tenant>/<channel> tenant:<tenant>
+kista admin channel follow <tenant>/<channel> tenant:<tenant> -mode manual   # a production channel
+kista admin channel follow <tenant>/<channel> tenant:<tenant>                # auto: development, staging
 ```
+
+Every key of the tenant publishes every name of the tenant. So a production channel follows
+`tenant:<tenant>` in `manual` mode (or with a delay, `kista admin channel hold`), and `auto` is for
+development or staging channels; separate tenants for separate trust boundaries remain an option.
 
 kista places each build at its arrival in the channels that take the tenant's source: an automatic
 rule or follow after the channel's delay, a manual one when an administrator places it. A delay or a
@@ -140,9 +145,9 @@ manual rule is set in kista by its administrators: the job publishes the same wa
   it with its own key, so no signing key is needed in CI.
 - The job summary shows where kista placed each build (each channel and its release's state). When
   no channel takes it yet, it says so, with what kista's administrator does; when kista answers
-  without the placements, its placement pass places the build. A build kista revoked (its key was
-  removed with `purge_held` after the build was placed) is placed nowhere again: the job fails, and
-  says to publish a new version.
+  without the placements, its placement pass places the build. A build kista revoked is placed
+  nowhere again (its key was removed with `-purge-held`: the builds no release holds were purged,
+  the placed ones kept, revoked): the job fails, and says to publish a new version.
 - It skips wasm builds while kista does not take them, and says so in the job summary.
 - It retries a busy kista (a `429` typed `rate-limited`, `upload-slots` or `ingest-busy`, after its
   `Retry-After`; a `408`, a `5xx`, a broken connection), signing again. A `429` typed
@@ -154,10 +159,12 @@ publication route, and its phase 5a-3 the publishers: a key is the tenant's, and
 tenant's own source. So the workflow's inputs `channel` and `catalogue`, and the script's `--channel`
 and `--catalogue`, are gone. A caller that still passes one fails before anything runs: GitHub names
 the input the workflow does not define, and the script exits with its usage error. Remove them (and
-a `KISTA_CHANNEL` variable that set `channel`); after kista's upgrade, register the key on the tenant
-and make the channels follow `tenant:<tenant>`, as above. The kit still publishes to a kista before
-phase 5a-3, where a key is a publisher's: there `--check` needs the publisher's `publish` grant on
-the name without a channel, and the entry is the publisher's (`publisher:<publisher>`).
+a `KISTA_CHANNEL` variable that set `channel`). kista's migration `0068_tenant_keys` needs a fresh
+store (it refuses one holding publishers, builds or follows), so nothing is carried over: after
+kista's upgrade, register the keys on the tenant and make the channels follow `tenant:<tenant>`
+anew, as above. The kit still publishes to a kista before phase 5a-3, where a key is a publisher's:
+there `--check` needs the publisher's `publish` grant on the name without a channel, and the entry
+is the publisher's (`publisher:<publisher>`).
 
 **The entry's summary and icon** (kista spec 0036). `entry_summary` and `icon` set the tenant's
 catalogue entry of the extension (`tenant:<tenant>`, as kista's answer names it) once its builds are
@@ -192,7 +199,7 @@ cd "$(mktemp -d)" && ssh-keygen -t ed25519 -N '' -C myext-ci -f publisher_key
 
 # kista's administrator: the key on the tenant, and the channels that take the tenant's builds
 kista admin tenant publisher-key add <tenant> publisher_key.pub -expires 365d
-kista admin channel follow <tenant>/<channel> tenant:<tenant>
+kista admin channel follow <tenant>/<channel> tenant:<tenant> -mode manual   # auto for development, staging
 
 # the developer: check it, then keep the private half as an environment's secret and delete the file
 KISTA_PUBLISHER_KEY=publisher_key python3 <this repository>/scripts/kista_publish.py --url <kista URL> --tenant <tenant> --name myext --check
