@@ -61,6 +61,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     whoami = {}
     build = {}  # a catalogue publication's answer (kista spec 0053 phase 4c: its source and placements)
     meta = None  # the catalogue entry's metadata (kista's answer); None: no entry (404)
+    members = ()  # the members a metadata write has (as kista: a write replaces them all; any other is refused)
     puts = []  # the metadata writes' bodies, decoded
     detail = ""  # a problem's detail (else the fake's own)
 
@@ -110,14 +111,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
         if want.get("summary") is not None:
             want["summary"] = unicodedata.normalize("NFC", want["summary"].strip())
         icon = want.get("icon")
-        if want.get("summary") and len(want["summary"]) > 160 or \
+        if want.get("summary") and len(want["summary"]) > 160 or set(want) - set(Fake.members) or \
                 icon and "data" in icon and not base64.b64decode(icon["data"]).startswith(b"\x89PNG"):
             Fake.answers.insert(0, (400, "invalid"))
         if self.answer(200, {}) == 200:
-            icon = want.get("icon")
             if icon and "data" in icon:
                 icon = {"sha256": hashlib.sha256(base64.b64decode(icon["data"])).hexdigest(), "width": 64, "height": 64}
-            Fake.meta = dict(Fake.meta or {}, summary=want.get("summary") or None, icon=icon, signed_at="2026-10-30T10:00:00Z")
+            # the whole metadata replaced: a member left out, or "", is cleared
+            Fake.meta = dict(Fake.meta or {}, **{k: want.get(k) or None for k in Fake.members if k != "icon"}, icon=icon,
+                             signed_at="2026-10-30T10:00:00Z")
 
     def log_message(self, *a):
         pass
@@ -152,7 +154,9 @@ class Test(unittest.TestCase):
     def setUp(self):
         Fake.answers, Fake.requests, Fake.bodies, Fake.signed, Fake.retry_after = [], [], [], [], "0"
         Fake.build = {"state": "available", "source": "publisher:ci", "placed": [{"channel": "prod", "state": "active"}]}
-        Fake.meta, Fake.puts, Fake.detail = {"summary": None, "icon": None}, [], ""
+        # kista since spec 0050: the links and the licence text beside the summary and the icon
+        Fake.members = ("summary", "icon", "docs", "homepage", "repository", "license")
+        Fake.meta, Fake.puts, Fake.detail = {k: None for k in Fake.members}, [], ""
         # a publisher with a publish grant without a channel: the catalogue's
         Fake.whoami = {"tenant": "acme", "provider": "key", "publishers": [{"publisher": "ci", "id": "p1", "credential": "key:x"}],
                        "grants": [{"principal": "publisher:ci", "verbs": ["publish"]}]}
@@ -648,6 +652,9 @@ class Test(unittest.TestCase):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
         icon, data = self.icon()
+        # the links and the licence text someone else set (kista spec 0050): every write sends them back
+        kept = {"docs": "https://docs.example/geo", "homepage": None, "repository": "https://git.example/geo", "license": "MIT"}
+        Fake.meta.update(kept)
         # the entry of the source the publication's answer names: no whoami
         code, summary = self.run_main(p, extra=["--entry-summary", "Geometry tools", "--icon", icon])
         self.assertEqual(code, 0, summary)
@@ -658,7 +665,7 @@ class Test(unittest.TestCase):
         want, ctype = Fake.puts[0]
         self.assertEqual(ctype, "application/json")
         self.assertEqual(want, {"summary": "Geometry tools",
-                                "icon": {"content_type": "image/png", "data": base64.b64encode(data).decode()}})
+                                "icon": {"content_type": "image/png", "data": base64.b64encode(data).decode()}, **kept})
         self.assertIn("| myext |  | metadata | summary and icon: set |", summary)
         sha = hashlib.sha256(data).hexdigest()
 
@@ -669,17 +676,29 @@ class Test(unittest.TestCase):
         self.assertIn("summary and icon: unchanged", summary)
         # the summary alone: the icon kept by its hash, never sent again
         code, summary = self.run_main(p, extra=["--entry-summary", "Geometry tools, 2D"])
-        self.assertEqual(Fake.puts[-1][0], {"summary": "Geometry tools, 2D", "icon": {"sha256": sha}})
+        self.assertEqual(Fake.puts[-1][0], {"summary": "Geometry tools, 2D", "icon": {"sha256": sha}, **kept})
         # the same icon by file: kept by its hash; another summary kept as it is
         Fake.puts = []
         code, summary = self.run_main(p, extra=["--icon", icon, "--entry-summary", "Geo"])
-        self.assertEqual(Fake.puts[-1][0], {"summary": "Geo", "icon": {"sha256": sha}})
+        self.assertEqual(Fake.puts[-1][0], {"summary": "Geo", "icon": {"sha256": sha}, **kept})
         code, summary = self.run_main(p, extra=["--icon", icon])
         self.assertIn("icon: unchanged", summary)
-        # empty values clear
+        # empty values clear the summary and the icon, never the rest
         code, summary = self.run_main(p, extra=["--icon=", "--entry-summary="])
-        self.assertEqual(Fake.puts[-1][0], {"summary": "", "icon": None})
+        self.assertEqual(Fake.puts[-1][0], {"summary": "", "icon": None, **kept})
         self.assertEqual(Fake.meta["icon"], None)
+        self.assertEqual({k: Fake.meta[k] for k in kept}, kept)
+
+    def test_entry_metadata_older_kista(self):
+        # a kista before spec 0050 has the summary and the icon only, and refuses a member it does not
+        # know: a write sends back only the members its read has
+        p = os.path.join(self.dir, "myext.duckdb_extension")
+        extension(p)
+        Fake.members, Fake.meta = ("summary", "icon"), {"summary": None, "icon": None}
+        code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(Fake.puts[-1][0], {"summary": "Geo", "icon": None})
+        self.assertIn("summary: set", summary)
 
     def test_entry_metadata_retries(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")

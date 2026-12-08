@@ -31,7 +31,9 @@ those of artifact directories that end in -extension-<arch><postfix>.
 0036), once for each extension published, after its builds: the entry is the publisher's,
 publisher:<name>, as the publication's answer names it (whoami's publisher, when no answer does).
 Its metadata is read and merged (what is not given is kept; an icon kista has already is kept by its
-hash, not sent again), and written only when it changes. An empty value clears that field.
+hash, not sent again), and written only when it changes. An empty value clears that field. kista's
+write replaces the whole metadata, so the members this script does not set (the links and the
+licence text, kista spec 0050) are sent back as they were read.
 
 Each request is signed with the publisher's SSH key (kista spec 0023), from the environment variable
 --key-env names: the private key itself, its base64, or a file holding it. The key is written to a
@@ -95,6 +97,9 @@ FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}  # printable, but show nothin
 # kista takes a signed request within five minutes of its signed-at: a stale write waits at most so long
 STALE_WAIT = 310
 STALE_TRIES = 20  # and at most so many tries (a write of the same second waits a second each)
+# an entry's metadata members this script does not set, sent back as read (kista spec 0050): kista's
+# write replaces the whole metadata, clearing a member left out
+KEPT_META = ("docs", "homepage", "repository", "license")
 PUBLISHER = "publisher:"  # a publisher's source, as kista names it: publisher:<name>
 DEPRECATED_CHANNEL = ("--channel is deprecated: kista's spec 0053 phase 4d removes the channel's publication route. "
                       "Publish into the catalogue (leave out --channel), with a publish grant on the name without a "
@@ -569,9 +574,10 @@ def ahead(signed_at, now=None):
 def set_meta(base, tenant, source, name, signer, summary=None, icon=None, sleep=None, clock=None):
     """Sets a catalogue entry's summary and icon (kista spec 0036): reads the entry's metadata, merges
     (None keeps a field, "" or b"" clears it; an icon kista has already is kept by its hash, not sent
-    again), and writes it when it changes. summary is as kista stores it (check_summary's). Returns
-    'set' or 'unchanged'; raises Refused otherwise. A stale write is tried again for as long as kista
-    takes a signed request (STALE_WAIT); anything else as a publication is."""
+    again), and writes it when it changes, with the members it does not set (KEPT_META) as it read
+    them. summary is as kista stores it (check_summary's). Returns 'set' or 'unchanged'; raises
+    Refused otherwise. A stale write is tried again for as long as kista takes a signed request
+    (STALE_WAIT); anything else as a publication is."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     url = meta_url(base, tenant, source, name)
     new_icon = icon_sha = None
@@ -594,6 +600,9 @@ def set_meta(base, tenant, source, name, signer, summary=None, icon=None, sleep=
             if (want["summary"] or None) == (cur.get("summary") or None) and \
                     (want["icon"] or {}).get("sha256") == have_icon and "data" not in (want["icon"] or {}):
                 return "unchanged"
+            # kista's write replaces the whole metadata: what this script does not set goes back as it
+            # was read, and only the members the read has (a kista before spec 0050 refuses any other)
+            want.update((k, cur[k]) for k in KEPT_META if k in cur)
             signed_json(signer, "PUT", url, want)
             return "set"
         except urllib.error.HTTPError as e:

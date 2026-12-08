@@ -158,7 +158,8 @@ go with it. Leave `channel` empty (and drop a `KISTA_CHANNEL` variable): grant t
 catalogue entry (`publisher:<publisher>`, as kista's answer names it) once its builds are published.
 The entry's metadata is read and merged: an input left empty keeps what kista has, and an icon kista
 has already is kept by its hash, not sent again; nothing is written when nothing changes (a summary
-is compared as kista stores it: trimmed, NFC).
+is compared as kista stores it: trimmed, NFC). kista's write replaces the whole metadata, so the
+entry's links and licence text (kista spec 0050, set by others) are sent back as they were read.
 - Both are checked before anything is published, so a bad value never leaves builds published and
   the job failed. The summary is plain text on one line, at most 160 characters. The icon is a
   square PNG of 64 to 512 pixels, at most 256 KiB, without text, Exif or colour-profile chunks
