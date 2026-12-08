@@ -25,6 +25,13 @@ import kista_publish  # noqa: E402
 import time  # noqa: E402
 
 
+# kista's metadata settings' defaults, as it answers them with an entry's metadata (spec 0050)
+DEFAULT_LIMITS = {"summary_max": 160, "license_max": 100, "url_max": 400, "icon_max_size": 256 * 1024, "icon_min_side": 64,
+                  "icon_max_side": 512}
+# those the script checks before an upload
+DEFAULT_LIMITS_KIT = {k: DEFAULT_LIMITS[k] for k in ("summary_max", "icon_max_size", "icon_min_side", "icon_max_side")}
+
+
 class _Clock:
     """The time module, with sleep recorded instead of slept, and the monotonic clock moved by it."""
 
@@ -62,6 +69,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
     build = {}  # a catalogue publication's answer (kista spec 0053 phase 4c: its source and placements)
     meta = None  # the catalogue entry's metadata (kista's answer); None: no entry (404)
     members = ()  # the members a metadata write has (as kista: a write replaces them all; any other is refused)
+    limits = None  # the bounds answered with the metadata (kista spec 0050); None: none (an older kista)
+    meanwhile = []  # changes another writer makes to the metadata after each refused write, in order
+    entry_on_post = False  # a catalogue publication makes the entry (its first), when there is none
     puts = []  # the metadata writes' bodies, decoded
     detail = ""  # a problem's detail (else the fake's own)
 
@@ -92,14 +102,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         path, body = self.record("POST")
         Fake.bodies.append((body, self.headers["Content-Type"]))
-        self.answer(201, Fake.build if "/catalogue/" in path else {"id": "r1"})
+        if self.answer(201, Fake.build if "/catalogue/" in path else {"id": "r1"}) < 300 and Fake.meta is None and Fake.entry_on_post:
+            Fake.meta = {k: None for k in Fake.members}
 
     def do_GET(self):  # whoami, or an entry's metadata
         path, _ = self.record("GET")
         if path.endswith("/meta"):
             if Fake.meta is None:
                 Fake.answers.insert(0, 404)
-            self.answer(200, Fake.meta or {})
+            self.answer(200, dict(Fake.meta or {}, **({"limits": Fake.limits} if Fake.limits is not None else {})))
         else:
             self.answer(200, Fake.whoami)
 
@@ -107,19 +118,23 @@ class Fake(http.server.BaseHTTPRequestHandler):
         _, body = self.record("PUT")
         want = json.loads(body)
         Fake.puts.append((want, self.headers["Content-Type"]))
-        # as kista: the summary stored trimmed and NFC, at most 160 code points; an icon is a PNG
+        # as kista: the summary stored trimmed and NFC, within its limit; an icon is a PNG
         if want.get("summary") is not None:
             want["summary"] = unicodedata.normalize("NFC", want["summary"].strip())
         icon = want.get("icon")
-        if want.get("summary") and len(want["summary"]) > 160 or set(want) - set(Fake.members) or \
+        summary_max = (Fake.limits or DEFAULT_LIMITS)["summary_max"]
+        if want.get("summary") and len(want["summary"]) > summary_max or set(want) - set(Fake.members) or \
                 icon and "data" in icon and not base64.b64decode(icon["data"]).startswith(b"\x89PNG"):
             Fake.answers.insert(0, (400, "invalid"))
-        if self.answer(200, {}) == 200:
-            if icon and "data" in icon:
-                icon = {"sha256": hashlib.sha256(base64.b64decode(icon["data"])).hexdigest(), "width": 64, "height": 64}
-            # the whole metadata replaced: a member left out, or "", is cleared
-            Fake.meta = dict(Fake.meta or {}, **{k: want.get(k) or None for k in Fake.members if k != "icon"}, icon=icon,
-                             signed_at="2026-10-30T10:00:00Z")
+        if self.answer(200, {}) != 200:
+            if Fake.meanwhile:
+                Fake.meta.update(Fake.meanwhile.pop(0))
+            return
+        if icon and "data" in icon:
+            icon = {"sha256": hashlib.sha256(base64.b64decode(icon["data"])).hexdigest(), "width": 64, "height": 64}
+        # the whole metadata replaced: a member left out, or "", is cleared
+        Fake.meta = dict(Fake.meta or {}, **{k: want.get(k) or None for k in Fake.members if k != "icon"}, icon=icon,
+                         signed_at="2026-10-30T10:00:00Z")
 
     def log_message(self, *a):
         pass
@@ -157,6 +172,7 @@ class Test(unittest.TestCase):
         # kista since spec 0050: the links and the licence text beside the summary and the icon
         Fake.members = ("summary", "icon", "docs", "homepage", "repository", "license")
         Fake.meta, Fake.puts, Fake.detail = {k: None for k in Fake.members}, [], ""
+        Fake.limits, Fake.meanwhile, Fake.entry_on_post = dict(DEFAULT_LIMITS), [], False
         # a publisher with a publish grant without a channel: the catalogue's
         Fake.whoami = {"tenant": "acme", "provider": "key", "publishers": [{"publisher": "ci", "id": "p1", "credential": "key:x"}],
                        "grants": [{"principal": "publisher:ci", "verbs": ["publish"]}]}
@@ -537,6 +553,15 @@ class Test(unittest.TestCase):
         # kista answers a publication its grants do not cover 404: the catalogue needs a grant without a channel
         self.assertIn("kista answered 404 (the publisher may hold no publish grant on myext without a channel, which the "
                       "catalogue needs: --check tests it)", summary)
+        self.assertNotIn("phase 4d", summary)
+        # on a channel's route (deprecated) a 404 may be the route gone: kista's phase 4d removes it
+        Fake.answers = [404]
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, summary = self.run_main(p, where=("--channel", "prod"))
+        self.assertEqual(code, 1)
+        self.assertIn("kista answered 404 (kista's spec 0053 phase 4d removes the channel's publication route: leave out "
+                      "--channel; or the publisher holds no publish grant on myext in prod: --check tests it)", summary)
+        self.assertNotIn("which the catalogue needs", summary)
         Fake.answers, Fake.requests = [503] * 4, []
         self.assertEqual(self.run_main(p)[0], 1)
         self.assertEqual(len(Fake.requests), 4)
@@ -564,7 +589,9 @@ class Test(unittest.TestCase):
         self.assertEqual((q["version"], q["platform"], q["visibility"], auth), (["1.2.0"], ["linux_amd64"], ["public"], None))
         self.verify(*Fake.signed[0])
         self.assertIn("### kista: %s acme catalogue" % self.url, summary)
-        self.assertIn("| published (held until 2026-10-31T10:00:00Z); placed in no channel yet |", summary)
+        # a hold keeps it from placement by hand and promotion only (kista spec 0053)
+        self.assertIn("| published (held from placement by hand and promotion until 2026-10-31T10:00:00Z); placed in no channel "
+                      "yet |", summary)
         # an available build, and one the source has already
         Fake.build, Fake.answers, Fake.requests = {"state": "available", "source": "publisher:ci", "placed": []}, [201, 200], []
         code, summary = self.run_main(p, p)
@@ -609,9 +636,31 @@ class Test(unittest.TestCase):
         self.assertIn("| myext | 1.2.0 | osx_arm64 | published; placement left to kista's placement pass |", summary)
         self.assertEqual(summary.count("kista answered without the placements (a placement failed, or they could not be "
                                        "read): its placement pass places the builds shortly."), 1)
+        self.assertNotIn("Placed in no channel yet", summary)
+        # an answer naming no source: the note names the publisher whoami named for the entry's metadata
+        Fake.build = {"state": "available", "placed": []}
+        code, summary = self.run_main(paths[0], extra=["--entry-summary", "Geo"])
+        self.assertEqual(code, 0, summary)
+        self.assertIn("or no channel takes publisher:ci's builds", summary)
+        self.assertIn("`kista admin channel follow acme/<channel> publisher:ci`", summary)
         # an answer that is not the build's: nothing is made of it
-        self.assertEqual(kista_publish.build_answer("[]"), ("", "", None))
-        self.assertEqual(kista_publish.build_answer('{"placed": "prod", "source": 7}'), ("", "", None))
+        self.assertEqual(kista_publish.build_answer("[]"), ("", "", None, ""))
+        self.assertEqual(kista_publish.build_answer('{"placed": "prod", "source": 7, "revoked_at": 1}'), ("", "", None, ""))
+
+    def test_revoked(self):
+        # a build kista revoked (its key or its publisher removed after it was placed) answers again,
+        # placed nowhere: no channel takes it again, and the run fails
+        p = os.path.join(self.dir, "myext.duckdb_extension")
+        extension(p)
+        Fake.build = {"state": "available", "source": "publisher:ci", "placed": [], "revoked_at": "2026-12-01T10:00:00Z"}
+        Fake.answers = [200, 200, 200]  # whoami, the entry's limits, the publication
+        code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
+        self.assertEqual(code, 1)
+        self.assertIn("| myext | 1.2.0 | linux_amd64 | failed: myext 1.2.0 linux_amd64: revoked (2026-12-01T10:00:00Z): no channel "
+                      "takes it again; publish a new version |", summary)
+        self.assertIn("not set: no build of myext was published", summary)
+        self.assertEqual(Fake.puts, [])
+        self.assertNotIn("Placed in no channel yet", summary)
 
     def test_held_on_a_channel(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
@@ -638,9 +687,10 @@ class Test(unittest.TestCase):
             extension(paths[-1], arch)
         icon, _ = self.icon()
         for kind in ["catalogue-full", "tenant-limit"]:
-            Fake.answers, Fake.requests, self.sleeps[:] = [(429, kind)], [], []
+            # whoami and the entry's metadata (its limits) first, then the first build
+            Fake.answers, Fake.requests, self.sleeps[:] = [200, 200, (429, kind)], [], []
             code, summary = self.run_main(self.dir, extra=["--icon", icon])
-            self.assertEqual((code, len(Fake.requests), self.sleeps), (1, 1, []), kind)
+            self.assertEqual((code, len(Fake.requests), self.sleeps), (1, 3, []), kind)
             self.assertIn("429 (%s)" % kind, summary)
             self.assertEqual(summary.count("not sent: kista has no room"), 2, summary)  # the other build, the metadata
         # a busy kista's 429 is retried after its Retry-After
@@ -655,11 +705,13 @@ class Test(unittest.TestCase):
         # the links and the licence text someone else set (kista spec 0050): every write sends them back
         kept = {"docs": "https://docs.example/geo", "homepage": None, "repository": "https://git.example/geo", "license": "MIT"}
         Fake.meta.update(kept)
-        # the entry of the source the publication's answer names: no whoami
+        # whoami and the entry's metadata (its limits) before the upload, then the entry the
+        # publication's answer names
         code, summary = self.run_main(p, extra=["--entry-summary", "Geometry tools", "--icon", icon])
         self.assertEqual(code, 0, summary)
         M = "/api/v1/tenants/acme/catalogue/publisher:ci/extensions/myext/meta"
-        self.assertEqual([(m, path) for m, path, *_ in Fake.signed], [("POST", Fake.signed[0][1]), ("GET", M), ("PUT", M)])
+        self.assertEqual([(m, path) for m, path, *_ in Fake.signed],
+                         [("GET", "/api/v1/tenants/acme/whoami"), ("GET", M), ("POST", Fake.signed[2][1]), ("GET", M), ("PUT", M)])
         for signed in Fake.signed:
             self.verify(*signed)
         want, ctype = Fake.puts[0]
@@ -700,23 +752,89 @@ class Test(unittest.TestCase):
         self.assertEqual(Fake.puts[-1][0], {"summary": "Geo", "icon": None})
         self.assertIn("summary: set", summary)
 
+    def test_metadata_limits(self):
+        # the bounds are kista's settings, answered with the entry's metadata: read before any upload
+        p = os.path.join(self.dir, "myext.duckdb_extension")
+        extension(p)
+        Fake.limits = dict(DEFAULT_LIMITS, summary_max=20, icon_max_size=2048, icon_min_side=16, icon_max_side=128)
+        big, _ = self.icon(2048, width=32, height=32, name="big.png")
+        for extra, says in [(["--entry-summary", "x" * 21], "the summary is at most 20 characters (kista's limit; this one has 21)"),
+                            (["--icon", self.icon(width=256, height=256, name="wide.png")[0]],
+                             "the icon is 16 to 128 pixels a side (kista's limit; this one is 256x256)"),
+                            (["--icon", big], "the icon is at most 2 KiB (kista's limit; this one has 2072 bytes)")]:
+            Fake.signed = []
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_main(p, extra=extra)[0], 1, extra)
+            self.assertIn(says, err.getvalue())
+            self.assertEqual([m for m, *_ in Fake.signed], ["GET", "GET"])  # nothing uploaded
+        # within kista's limits, beyond its defaults: taken
+        Fake.limits = dict(DEFAULT_LIMITS, summary_max=200, icon_min_side=16)
+        code, summary = self.run_main(p, extra=["--entry-summary", "x" * 170, "--icon", self.icon(width=32, height=32)[0]])
+        self.assertEqual(code, 0, summary)
+        self.assertIn("summary and icon: set", summary)
+        self.assertNotIn("default", summary)
+
+    def test_metadata_limits_defaults(self):
+        # kista's defaults, said so: an entry's first publication (no entry to read yet), a kista that
+        # answers no limits, a dry run
+        p = os.path.join(self.dir, "myext.duckdb_extension")
+        extension(p)
+        Fake.meta, Fake.entry_on_post = None, True
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_main(p, extra=["--entry-summary", "x" * 161])[0], 1)
+        self.assertIn("the summary is at most 160 characters (kista's default: no entry yet; this one has 161)", err.getvalue())
+        self.assertNotIn("POST", [m for m, *_ in Fake.signed])
+        code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
+        self.assertEqual(code, 0, summary)
+        self.assertIn("summary: set", summary)
+        self.assertIn("kista has no entry of publisher:ci for myext yet (its first publication): the summary and the icon were "
+                      "checked against kista's default limits; kista checks them again when they are written, after the builds.",
+                      summary)
+        # a kista before its spec 0050 answers no limits
+        Fake.limits = None
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_main(p, extra=["--icon", self.icon(width=32, height=32)[0]])[0], 1)
+        self.assertIn("the icon is 64 to 512 pixels a side (kista's default: kista answered no limits; this one is 32x32)",
+                      err.getvalue())
+        code, summary = self.run_main(p, extra=["--entry-summary", "Geo2"])
+        self.assertEqual(code, 0, summary)
+        self.assertIn("kista answered no summary_max, icon_max_size, icon_min_side, icon_max_side for publisher:ci's myext (a "
+                      "kista before its spec 0050): the summary and the icon were checked against kista's defaults.", summary)
+        # a dry run reads nothing
+        Fake.requests = []
+        code, summary = self.run_main(p, extra=["--entry-summary", "Geo3", "--dry-run"])
+        self.assertEqual((code, Fake.requests), (0, []))
+        self.assertIn("A dry run reads nothing from kista: the summary and the icon were checked against kista's default limits.",
+                      summary)
+        self.assertEqual(kista_publish.limits_of({"limits": {"summary_max": 20, "icon_min_side": True, "icon_max_side": "512"}}),
+                         (dict(DEFAULT_LIMITS_KIT, summary_max=20), ["icon_max_size", "icon_min_side", "icon_max_side"]))
+
     def test_entry_metadata_retries(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
         # stale: read again and write once the clock passes the entry's signed_at; conflict: read again
-        # POST, the read, a stale write; the read, a conflicting write; the read, the write
-        Fake.answers = [201, 200, (409, "stale"), 200, (409, "conflict"), 200, 200]
+        # whoami and the limits' read; POST, the read, a stale write; the read, a conflicting write; the
+        # read, the write
+        Fake.answers = [200, 200, 201, 200, (409, "stale"), 200, (409, "conflict"), 200, 200]
+        # another writer changes the links after each refused write: each write sends what it read last
+        Fake.meanwhile = [{"docs": "https://docs.example/v2"}, {"license": "Apache-2.0"}]
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 0, summary)
-        self.assertEqual([m for m, *_ in Fake.signed], ["POST", "GET", "PUT", "GET", "PUT", "GET", "PUT"])
+        self.assertEqual([m for m, *_ in Fake.signed], ["GET", "GET", "POST", "GET", "PUT", "GET", "PUT", "GET", "PUT"])
         self.assertEqual(self.sleeps, [1])
+        self.assertEqual([(w.get("docs"), w.get("license")) for w, _ in Fake.puts],
+                         [(None, None), ("https://docs.example/v2", None), ("https://docs.example/v2", "Apache-2.0")])
+        self.assertEqual((Fake.meta["docs"], Fake.meta["license"]), ("https://docs.example/v2", "Apache-2.0"))
         # a full catalogue or tenant stops; a metadata write's rate is waited for
         for kind in ["catalogue-full", "tenant-limit"]:
-            Fake.answers, Fake.meta = [201, 200, (429, kind)], {"summary": None, "icon": None}
+            Fake.answers, Fake.meta = [200, 200, 201, 200, (429, kind)], {"summary": None, "icon": None}
             code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
             self.assertEqual(code, 1)
             self.assertIn("metadata: kista answered 429 (%s)" % kind, summary)
-        Fake.answers, Fake.retry_after, self.sleeps[:] = [201, 200, (429, "rate-limited"), 200, 200], "2", []
+        Fake.answers, Fake.retry_after, self.sleeps[:] = [200, 200, 201, 200, (429, "rate-limited"), 200, 200], "2", []
         self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo2"])[0], 0)
         self.assertEqual(self.sleeps, [2])
         # no entry of the key's source: refused, named
@@ -728,16 +846,17 @@ class Test(unittest.TestCase):
     def test_entry_metadata_only_after_its_builds(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        Fake.answers = [400]
+        # whoami and the limits' read, then a refused build
+        Fake.answers = [200, 200, 400]
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 1)
         self.assertIn("not set: no build of myext was published", summary)
-        self.assertEqual(len(Fake.requests), 1)
+        self.assertEqual(len(Fake.requests), 3)
         # on a channel's publication too
-        Fake.answers, Fake.requests = [400], []
+        Fake.answers, Fake.requests = [200, 200, 400], []
         with contextlib.redirect_stderr(io.StringIO()):
             code, summary = self.run_main(p, where=("--channel", "prod"), extra=["--entry-summary", "Geo"])
-        self.assertEqual((code, len(Fake.requests)), (1, 1))
+        self.assertEqual((code, len(Fake.requests)), (1, 3))
         self.assertIn("not set: no build of myext was published", summary)
 
     def test_icon_checked_first(self):
@@ -749,8 +868,9 @@ class Test(unittest.TestCase):
         big, _ = self.icon(256 * 1024, name="big.png")
         oblong, _ = self.icon(width=64, height=128, name="oblong.png")
         tiny, _ = self.icon(width=32, height=32, name="tiny.png")
-        cases = [(not_png, "the icon is a PNG"), (big, "at most 256 KiB"), (oblong, "square, 64 to 512 pixels a side (this "
-                 "one is 64x128)"), (tiny, "this one is 32x32"), (os.path.join(self.dir, "none.png"), "none.png")]
+        # its form, before anything is sent
+        cases = [(not_png, "the icon is a PNG"), (oblong, "the icon is square (this one is 64x128)"),
+                 (os.path.join(self.dir, "none.png"), "none.png")]
         # a symbolic link (the publish workflow runs on Linux; Windows makes one only with a privilege)
         if os.name != "nt":
             link = os.path.join(self.dir, "link.png")
@@ -762,6 +882,14 @@ class Test(unittest.TestCase):
                 self.assertEqual(self.run_main(p, extra=["--icon", path])[0], 1)
             self.assertIn(says, err.getvalue())
         self.assertEqual(Fake.requests, [])
+        # its size and its side, against kista's limits, before any upload
+        for path, says in [(big, "the icon is at most 256 KiB (kista's limit; this one has 262168 bytes)"),
+                           (tiny, "the icon is 64 to 512 pixels a side (kista's limit; this one is 32x32)")]:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_main(p, extra=["--icon", path])[0], 1)
+            self.assertIn(says, err.getvalue())
+        self.assertEqual([m for m, *_ in Fake.signed], ["GET", "GET"] * 2)
 
     def test_check_catalogue(self):
         # --catalogue (the default) needs a publish grant without a channel, whatever else whoami says
@@ -792,15 +920,20 @@ class Test(unittest.TestCase):
     def test_summary_checked_and_normalised(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        # a bad summary is refused before anything is published
-        for value, says in [("line\nbreak", "plain text on one line"), ("x" * 161, "at most 160 characters"),
-                            ("x" + "\u0301" * 5, "more than 4 combining marks"), ("\u3164", "invisible filler"),
-                            ("a\u200bb", "control, format or separator")]:
+        # a bad summary is refused before anything is published: its form before anything is sent
+        for value, says in [("line\nbreak", "plain text on one line"), ("x" + "\u0301" * 5, "more than 4 combining marks"),
+                            ("\u3164", "invisible filler"), ("a\u200bb", "control, format or separator")]:
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 self.assertEqual(self.run_main(p, extra=["--entry-summary", value])[0], 1, value)
             self.assertIn(says, err.getvalue())
         self.assertEqual(Fake.requests, [])
+        # its length against kista's limit, read before any upload
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_main(p, extra=["--entry-summary", "x" * 161])[0], 1)
+        self.assertIn("the summary is at most 160 characters (kista's limit; this one has 161)", err.getvalue())
+        self.assertEqual([m for m, *_ in Fake.signed], ["GET", "GET"])
         # sent as kista stores it (trimmed, NFC); the same text in another form is no change
         code, _ = self.run_main(p, extra=["--entry-summary", "  Cafe\u0301 tools "])
         self.assertEqual((code, Fake.puts[-1][0]["summary"]), (0, "Caf\u00e9 tools"))
@@ -809,43 +942,44 @@ class Test(unittest.TestCase):
         self.assertEqual((code, Fake.puts), (0, []))
         self.assertIn("summary: unchanged", summary)
         # kista refuses what the script let through: named, the build published
-        Fake.answers = [201, 200, (400, "invalid")]
+        Fake.answers = [200, 200, 201, 200, (400, "invalid")]
         code, summary = self.run_main(p, extra=["--entry-summary", "Other"])
         self.assertEqual(code, 1)
         self.assertIn("metadata: kista answered 400", summary)
 
     def test_metadata_source(self):
-        # the entry is publisher:<name> (kista spec 0053), never publisher-id:<id>, which kista removed
+        # the entry is publisher:<name> (kista spec 0053), never publisher-id:<id>, which kista removed:
+        # whoami names the key's one publisher before the uploads (for the entry's limits); a
+        # publication's answer names the source its build landed in
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        # the source a catalogue publication's answer names: no whoami
+        W, B = "/api/v1/tenants/acme/whoami", "/api/v1/tenants/acme/catalogue/extensions/myext/builds"
+        M = "/api/v1/tenants/acme/catalogue/%s/extensions/myext/meta"
+        Fake.whoami = {"publishers": [{"publisher": "geo-ci", "id": "p9"}]}
         Fake.build = {"state": "available", "source": "publisher:geo-ci", "publisher_id": "p9", "placed": []}
         self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo"])[0], 0)
-        self.assertEqual([path for path, *_ in Fake.requests][1:],
-                         ["/api/v1/tenants/acme/catalogue/publisher:geo-ci/extensions/myext/meta"] * 2)
-        # an answer without it: whoami's publisher, the first by id as kista takes it, retried when kista is busy
-        Fake.build = {"state": "available", "publisher_id": "p9", "placed": []}
-        Fake.requests, Fake.whoami = [], {"publishers": [{"publisher": "ci", "id": "0b"}, {"publisher": "other", "id": "0a"}]}
-        Fake.answers, Fake.retry_after = [201, (429, "rate-limited"), 503, 200], "4"
-        self.sleeps[:] = []
-        self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo2"])[0], 0)
-        self.assertEqual([path for path, *_ in Fake.requests][1:4], ["/api/v1/tenants/acme/whoami"] * 3)
-        self.assertEqual(self.sleeps, [4, 4])
-        self.assertEqual([path for path, *_ in Fake.requests][4:],
-                         ["/api/v1/tenants/acme/catalogue/publisher:other/extensions/myext/meta"] * 2)
-        # a channel's publication (deprecated) answers no source: whoami's
+        self.assertEqual([path for path, *_ in Fake.requests], [W, M % "publisher:geo-ci", B] + [M % "publisher:geo-ci"] * 2)
+        # a channel's publication (deprecated) answers no source: whoami's, retried when kista is busy
         Fake.requests, Fake.whoami = [], {"publishers": [{"publisher": "ci", "id": "p1"}]}
+        Fake.answers, Fake.retry_after = [(429, "rate-limited"), 503, 200], "4"
+        self.sleeps[:] = []
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.run_main(p, where=("--channel", "prod"), extra=["--entry-summary", "Geo3"])[0], 0)
-        self.assertEqual([path for path, *_ in Fake.requests][1:],
-                         ["/api/v1/tenants/acme/whoami"] + ["/api/v1/tenants/acme/catalogue/publisher:ci/extensions/myext/meta"] * 2)
-        # whoami naming no publisher: the entry cannot be named, the build published
-        Fake.requests, Fake.whoami = [], {"publishers": [{"id": "p1"}]}
-        code, summary = self.run_main(p, extra=["--entry-summary", "Geo4"])
-        self.assertEqual((code, len(Fake.requests)), (1, 2))
-        self.assertIn("| myext |  | metadata | failed: whoami: the key names no publisher", summary)
-        self.assertIn("| myext | 1.2.0 | linux_amd64 | published; placed in no channel yet |", summary)
-        self.assertNotIn("publisher-id:", summary)
+            self.assertEqual(self.run_main(p, where=("--channel", "prod"), extra=["--entry-summary", "Geo2"])[0], 0)
+        self.assertEqual([path for path, *_ in Fake.requests],
+                         [W] * 3 + [M % "publisher:ci", "/api/v1/tenants/acme/channels/prod/extensions/myext/releases"]
+                         + [M % "publisher:ci"] * 2)
+        self.assertEqual(self.sleeps, [4, 4])
+        # a key is one publisher's (kista: a fingerprint is unique in a tenant); a whoami naming none, or
+        # several, names no entry: refused before any upload
+        for pubs, says in [([{"id": "p1"}], "the key names no publisher"),
+                           ([{"publisher": "b", "id": "p2"}, {"publisher": "a", "id": "p1"}], "the key names several publishers (a, b)")]:
+            Fake.requests, Fake.whoami = [], {"publishers": pubs}
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, summary = self.run_main(p, extra=["--entry-summary", "Geo3"])
+            self.assertEqual((code, [path for path, *_ in Fake.requests]), (1, [W]), pubs)
+            self.assertIn(says, err.getvalue())
+        self.assertEqual(kista_publish.source_of('{"publishers": [{"publisher": "ci", "id": "p1"}]}'), "publisher:ci")
 
     def test_stale_bounded_by_time(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
@@ -856,7 +990,7 @@ class Test(unittest.TestCase):
         ahead = (kista_publish.datetime.datetime.now(kista_publish.datetime.timezone.utc)
                  + kista_publish.datetime.timedelta(seconds=100)).strftime("%Y-%m-%dT%H:%M:%S.5Z")
         Fake.meta = {"summary": None, "icon": None, "signed_at": ahead}
-        Fake.answers = [201] + [200, (409, "stale")] * 5
+        Fake.answers = [200, 200, 201] + [200, (409, "stale")] * 5
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 1)
         self.assertEqual(len(self.sleeps), 3)
@@ -864,7 +998,7 @@ class Test(unittest.TestCase):
         self.assertIn("signed at " + ahead + " and this clock says", summary)
         # a write of the same second again and again: a second each, at most STALE_TRIES tries
         Fake.meta = {"summary": None, "icon": None, "signed_at": "2026-01-01T00:00:00Z"}
-        Fake.answers, self.sleeps[:] = [201] + [200, (409, "stale")] * 30, []
+        Fake.answers, self.sleeps[:] = [200, 200, 201] + [200, (409, "stale")] * 30, []
         self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo"])[0], 1)
         self.assertEqual(self.sleeps, [1] * kista_publish.STALE_TRIES)
 
@@ -891,7 +1025,6 @@ class Test(unittest.TestCase):
         self.assertIn("give --name (found one, two)", err.getvalue())
         self.assertEqual(Fake.requests, [])
         # with --name, its own entry
-        Fake.whoami = {"publishers": [{"id": "p1"}]}
         self.assertEqual(self.run_main(self.dir, extra=["--name", "one", "--entry-summary", "One"])[0], 0)
 
     def test_stop_rows_name_each_build(self):

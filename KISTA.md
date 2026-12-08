@@ -140,7 +140,9 @@ are.
   it with its own key, so no signing key is needed in CI.
 - The job summary shows where kista placed each build (each channel and its release's state). When
   no channel takes it yet, it says so, with what kista's administrator does; when kista answers
-  without the placements, its placement pass places the build.
+  without the placements, its placement pass places the build. A build kista revoked (its key or
+  its publisher removed after it was placed) is placed nowhere again: the job fails, and says to
+  publish a new version.
 - It skips wasm builds while kista does not take them, and says so in the job summary.
 - It retries a busy kista (a `429` typed `rate-limited`, `upload-slots` or `ingest-busy`, after its
   `Retry-After`; a `408`, a `5xx`, a broken connection), signing again. A `429` typed
@@ -161,10 +163,17 @@ has already is kept by its hash, not sent again; nothing is written when nothing
 is compared as kista stores it: trimmed, NFC). kista's write replaces the whole metadata, so the
 entry's links and licence text (kista spec 0050, set by others) are sent back as they were read.
 - Both are checked before anything is published, so a bad value never leaves builds published and
-  the job failed. The summary is plain text on one line, at most 160 characters. The icon is a
-  square PNG of 64 to 512 pixels, at most 256 KiB, without text, Exif or colour-profile chunks
-  (`oxipng --strip all icon.png` strips them); kista checks its chunks and names the rule it breaks.
-  These checks mirror kista's, and kista decides finally (its Unicode tables may differ from Python's).
+  the job failed. The summary is plain text on one line. The icon is a square PNG without text, Exif
+  or colour-profile chunks (`oxipng --strip all icon.png` strips them); kista checks its chunks and
+  names the rule it breaks.
+- Their bounds are kista's settings (its `metadata` block), which kista answers with the entry's
+  metadata: before any upload the job reads them and checks the summary's length and the icon's size
+  and sides against them. kista's defaults are a summary of at most 160 characters and an icon of 64
+  to 512 pixels a side, at most 256 KiB. For an entry's first publication (no entry to read yet), a
+  kista that answers no bounds, or a dry run, the job checks against those defaults and says so;
+  kista checks again when the metadata is written, after the builds, so a kista set below its
+  defaults refuses an entry's first metadata only then.
+- These checks mirror kista's, and kista decides finally (its Unicode tables may differ from Python's).
 - `icon` is a file's path in the calling repository, as written: no leading `./`, no `..`, no pattern characters
   (`*?[]!#\`), no line ends. That file alone is checked out (with Git LFS), and it must stay inside
   the checkout: a link out of it is refused.
