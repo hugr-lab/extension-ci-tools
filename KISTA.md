@@ -223,6 +223,9 @@ the CI host (DuckDB's build containers may have an older OpenSSH). The key is in
 variable `KISTA_PUBLISHER_KEY` (`--key-env` names another): the key itself, its base64 (GitLab's
 masked variables hold no newlines), or a file holding it (a GitLab File variable is one). The script
 copies it to a private file of its own, in `RUNNER_TEMP` when set, and removes it at the end.
+`kista admin` and `kista serve` refuse to start with `KISTA_PUBLISHER_KEY`, or any other `KISTA_*`
+variable that is not one of their settings, in their environment: run the script and kista in
+separate environments.
 
 ```text
 python3 extension-ci-tools/scripts/kista_publish.py --url https://kista.example.org --tenant acme --name myext --check
