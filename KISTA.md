@@ -209,9 +209,8 @@ reaching that extension; with the deprecated `--channel`, one on that channel). 
 the key, register the new one, replace the secret, and remove the old one in kista (`kista admin
 publisher key list|remove`).
 
-For a licensed extension whose keys kista should record, a server administrator marks the publisher
-(`kista admin publisher license-keys <tenant> <publisher> on`, kista spec 0021) before registering
-its key.
+Every publisher's publications record their builds' licence keys (kista specs 0021 and 0053): a
+licensed extension needs nothing more.
 
 **Pinning.** Pin the workflow to a commit, as for any third-party workflow, and give the same commit
 as `ci_tools_version`: it is the publication script the job checks out and hands the key to, so
