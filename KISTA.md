@@ -31,7 +31,7 @@ CI. The design is kista's spec 0022 (`specs/0022-developer-kit/spec.md`).
 | `kista/scripts/sdk-test.sh` | Builds DuckDB at the pin with the SDK's test extension, then runs the SDK's tests. |
 | `kista/scripts/kista-vectors.sh` | Copies or checks the vectors against a kista checkout. |
 | `makefiles/kista.Makefile` | Passes `KISTA_LICENSE_KEYS` to the extension's CMake. |
-| `scripts/kista_publish.py` | Publishes built extensions to a kista channel or the tenant's catalogue, and sets a catalogue entry's summary and icon, each request signed with the publisher's SSH key (standard-library Python and OpenSSH). |
+| `scripts/kista_publish.py` | Publishes built extensions into a kista tenant's catalogue, and sets the catalogue entry's summary and icon, each request signed with the publisher's SSH key (standard-library Python and OpenSSH). |
 | `.github/workflows/_kista_publish.yml` | The reusable publication job. |
 | `.github/workflows/kista.yml` | This fork's own CI for the above. |
 | `.github/workflows/_extension_distribution.yml` | Inputs for Enterest's builders (below). |
@@ -110,40 +110,55 @@ jobs:
       environment: release                       # whose secret holds the key, behind its rules
       kista_url: ${{ vars.KISTA_URL }}
       tenant: ${{ vars.KISTA_TENANT }}
-      channel: ${{ vars.KISTA_CHANNEL }}
     secrets:
       KISTA_PUBLISHER_KEY: ${{ secrets.KISTA_PUBLISHER_KEY }}
 ```
 
+**The flow** (kista specs 0033 and 0053). The job publishes into the tenant's catalogue, as the
+publisher's builds (the source `publisher:<publisher>`). It names no channel: the channels decide.
+kista's administrator, once:
+- grants the publisher `publish` on the name without a channel: on the extension, on an extension
+  group holding it, or on every name, and of no other package type;
+- makes each channel that should take its builds follow the publisher (`auto`, or `manual` to place
+  each version by hand), or names the publisher in a rule of the extension.
+
+```text
+kista admin grant add <tenant> -principal publisher:<publisher> -verb publish -extension myext
+kista admin channel follow <tenant>/<channel> publisher:<publisher>
+```
+
+kista places each build at its arrival in the channels that take the publisher: an automatic rule or
+follow after the channel's delay, a manual one when an administrator places it. A delay, a manual
+rule or a hold is set in kista by its administrators: the job publishes the same way whatever they
+are.
+
 **What the job does.**
-- It checks the key first (a signed `whoami`), so a key kista does not know fails before any upload.
-- It uploads each platform's build as it is. kista checks it and signs it with the channel's key,
-  so no signing key is needed in CI.
+- It checks the key and its grant first (a signed `whoami`: `--check --name myext`), so a key kista
+  does not know, or a publisher without a `publish` grant on the name without a channel, fails
+  before any upload.
+- It uploads each platform's build as it is. kista checks it, and each channel that places it signs
+  it with its own key, so no signing key is needed in CI.
+- The job summary shows where kista placed each build (each channel and its release's state). When
+  no channel takes it yet, it says so, with what kista's administrator does; when kista answers
+  without the placements, its placement pass places the build.
 - It skips wasm builds while kista does not take them, and says so in the job summary.
 - It retries a busy kista (a `429` typed `rate-limited`, `upload-slots` or `ingest-busy`, after its
   `Retry-After`; a `408`, a `5xx`, a broken connection), signing again. A `429` typed
   `catalogue-full` or `tenant-limit` clears only when room is made in kista: the job stops there,
   sends nothing more and fails, and the summary says so.
 
-**Into the catalogue** (kista spec 0033). With `catalogue: true` and no `channel`, the builds go into
-the tenant's catalogue only, placed in no channel: the channels take them by their rules, or an
-administrator places them. A publisher with a hold must publish so (a channel answers it `409`
-`held`), and its builds are held until their time; the summary shows until when. The publisher
-needs a `publish` grant without a channel: on the extension, on an extension group holding it, or
-on every name, and of no other package type:
+**A channel's route** (deprecated). `channel` publishes into that channel by the channel's
+publication route instead (`--channel` for the script), with a `publish` grant on the channel. The
+job and the script warn: kista's spec 0053 phase 4d removes that route, and `channel` and `--channel`
+go with it. Leave `channel` empty (and drop a `KISTA_CHANNEL` variable): grant the publisher
+`publish` on the name without a channel, and make the channel follow it, as above. `catalogue`
+(`true` by default) is kept for callers that set it; `false` is taken only with a channel.
 
-```text
-kista admin grant add <tenant> -principal publisher:<publisher> -verb publish -extension myext
-```
-
-The job tests it before it publishes (`--check --catalogue --name myext`, after checking its inputs
-and downloading the builds), unless the publisher is a distributor's, which needs no grant.
-
-**The entry's summary and icon** (kista spec 0036). `entry_summary` and `icon` set the catalogue
-entry's metadata once its builds are published, with a channel's publication too. The entry's
-metadata is read and merged: an input left empty keeps what kista has, and an icon kista has already
-is kept by its hash, not sent again; nothing is written when nothing changes (a summary is compared
-as kista stores it: trimmed, NFC).
+**The entry's summary and icon** (kista spec 0036). `entry_summary` and `icon` set the publisher's
+catalogue entry (`publisher:<publisher>`, as kista's answer names it) once its builds are published.
+The entry's metadata is read and merged: an input left empty keeps what kista has, and an icon kista
+has already is kept by its hash, not sent again; nothing is written when nothing changes (a summary
+is compared as kista stores it: trimmed, NFC).
 - Both are checked before anything is published, so a bad value never leaves builds published and
   the job failed. The summary is plain text on one line, at most 160 characters. The icon is a
   square PNG of 64 to 512 pixels, at most 256 KiB, without text, Exif or colour-profile chunks
@@ -160,26 +175,29 @@ an SSH key on GitHub: kista holds only the public half. Once, for a repository:
 # the developer: a key for CI, without a passphrase, outside the repository
 cd "$(mktemp -d)" && ssh-keygen -t ed25519 -N '' -C myext-ci -f publisher_key
 
-# kista's administrator: the publisher, what it may publish, and its key
+# kista's administrator: the publisher, what it may publish, its key, and the channels that take it
 kista admin publisher add <tenant> <publisher>
-kista admin grant add <tenant> -principal publisher:<publisher> -verb publish -channel <channel> -extension myext
+kista admin grant add <tenant> -principal publisher:<publisher> -verb publish -extension myext
 kista admin publisher key add <tenant> <publisher> publisher_key.pub -expires 365d
+kista admin channel follow <tenant>/<channel> publisher:<publisher>
 
 # the developer: check it, then keep the private half as an environment's secret and delete the file
-KISTA_PUBLISHER_KEY=publisher_key python3 <this repository>/scripts/kista_publish.py --url <kista URL> --tenant <tenant> --channel <channel> --check
+KISTA_PUBLISHER_KEY=publisher_key python3 <this repository>/scripts/kista_publish.py --url <kista URL> --tenant <tenant> --name myext --check
 # an environment only v* tags may deploy to: a workflow pushed on a branch cannot read its secret
 gh api -X PUT repos/<owner>/<repo>/environments/release --input - \
   <<< '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
 gh api -X POST repos/<owner>/<repo>/environments/release/deployment-branch-policies -f name='v*' -f type=tag
 gh secret set KISTA_PUBLISHER_KEY --env release < publisher_key
-gh variable set KISTA_URL --body <kista URL>; gh variable set KISTA_TENANT --body <tenant>; gh variable set KISTA_CHANNEL --body <channel>
+gh variable set KISTA_URL --body <kista URL>; gh variable set KISTA_TENANT --body <tenant>
 rm publisher_key
 ```
 
-`--check` signs a `whoami`: it fails on a key kista does not know, and, with `--channel` or
-`--catalogue`, on a publisher without a `publish` grant there (with `--name`, one reaching that
-extension). To replace the key, register the new one, replace the
-secret, and remove the old one in kista (`kista admin publisher key list|remove`).
+`--check` signs a `whoami`: it fails on a key kista does not know, and on a publisher without a
+`publish` grant on the name without a channel, which the catalogue needs (with `--name`, one
+reaching that extension; with the deprecated `--channel`, one on that channel). It prints the
+`whoami`, and names the source the key publishes as (`publisher:<publisher>`) on stderr. To replace
+the key, register the new one, replace the secret, and remove the old one in kista (`kista admin
+publisher key list|remove`).
 
 For a licensed extension whose keys kista should record, a server administrator marks the publisher
 (`kista admin publisher license-keys <tenant> <publisher> on`, kista spec 0021) before registering
@@ -206,15 +224,17 @@ masked variables hold no newlines), or a file holding it (a GitLab File variable
 copies it to a private file of its own, in `RUNNER_TEMP` when set, and removes it at the end.
 
 ```text
-python3 extension-ci-tools/scripts/kista_publish.py --url https://kista.example.org --tenant acme --check
+python3 extension-ci-tools/scripts/kista_publish.py --url https://kista.example.org --tenant acme --name myext --check
 python3 extension-ci-tools/scripts/kista_publish.py --url https://kista.example.org \
-  --tenant acme --channel prod build/release/extension/myext/myext.duckdb_extension
-# into the catalogue, with the entry's summary and icon
-python3 extension-ci-tools/scripts/kista_publish.py --url https://kista.example.org --tenant acme --catalogue \
+  --tenant acme build/release/extension/myext/myext.duckdb_extension
+# with the entry's summary and icon
+python3 extension-ci-tools/scripts/kista_publish.py --url https://kista.example.org --tenant acme \
   --entry-summary 'Geometry tools' --icon docs/icon.png build/release/extension/myext/myext.duckdb_extension
 ```
 
-`--dry-run` prints the statements it would sign and the key's fingerprint, and sends nothing.
+It prints a line for each build, with where kista placed it, and `--summary <file>` appends the
+same as a Markdown table. `--dry-run` prints the statements it would sign and the key's fingerprint,
+and sends nothing.
 `--entry-summary ''` or `--icon ''` clears that field. They set one extension's entry: with files of
 several extensions, give `--name`.
 
