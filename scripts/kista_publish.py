@@ -1,30 +1,42 @@
 #!/usr/bin/env python3
-"""Publishes built DuckDB extensions to a kista channel or catalogue (kista specs 0022, 0023, 0033, 0036).
+"""Publishes built DuckDB extensions into a kista tenant's catalogue (kista specs 0022, 0023, 0033, 0036, 0053).
 
-    kista_publish.py --url <kista> --tenant <t> (--channel <c> | --catalogue) [--visibility private|public]
+    kista_publish.py --url <kista> --tenant <t> [--visibility private|public]
                      [--name <extension>] [--postfix <artifact postfix>] [--key-env KISTA_PUBLISHER_KEY]
                      [--entry-summary <text>] [--icon <png>] [--summary <file>] [--dry-run] <file or directory>...
-    kista_publish.py --url <kista> --tenant <t> [--channel <c> | --catalogue] --check
+    kista_publish.py --url <kista> --tenant <t> [--name <extension>] --check
 
 Each .duckdb_extension found is read for its footer (DuckDB's metadata block: the extension version
-and platform) and posted, as built, to kista's publication route, a channel's:
-
-    POST <kista>/api/v1/tenants/<t>/channels/<c>/extensions/<name>/releases?version=…&platform=…
-
-kista checks the build and signs it with the channel's key. With --catalogue, it goes into the
-tenant's catalogue only, placed in no channel, for the channels' rules to take (kista spec 0033): a
-publisher with a hold publishes so, and its builds are held until their time.
+and platform) and posted, as built, into the tenant's catalogue, as its publisher's (kista specs
+0033 and 0053):
 
     POST <kista>/api/v1/tenants/<t>/catalogue/extensions/<name>/builds?version=…&platform=…
+
+kista checks the build, and the channels whose rule or follow takes the publisher place it at once,
+each signing it with its own key: an automatic one after the channel's delay, a manual one when an
+administrator places it. kista answers the build's source (publisher:<name>) and the channels it is
+placed in, which the outcome shows; an answer without them leaves the build to kista's placement
+pass. --catalogue, the default, is still taken.
+
+--channel <c> publishes into that channel instead, by the channel's publication route: deprecated,
+since kista's spec 0053 phase 4d removes the route. It warns, and works while kista has the route.
+
+    POST <kista>/api/v1/tenants/<t>/channels/<c>/extensions/<name>/releases?version=…&platform=…
 
 wasm builds are skipped: kista refuses them (its spec 0008). With --name, only that extension's
 files are taken; with --postfix (as the distribution's artifact_postfix, empty by default), only
 those of artifact directories that end in -extension-<arch><postfix>.
 
 --entry-summary and --icon set the catalogue entry's summary and icon (a square PNG, kista spec
-0036), once for each extension published, after its builds: the entry's metadata is read and merged
-(what is not given is kept; an icon kista has already is kept by its hash, not sent again), and
-written only when it changes. An empty value clears that field.
+0036), once for each extension published, after its builds: the entry is the publisher's,
+publisher:<name>, as the publication's answer names it (whoami's publisher, when no answer does).
+Its metadata is read and merged (what is not given is kept; an icon kista has already is kept by its
+hash, not sent again), and written only when it changes. An empty value clears that field. kista's
+write replaces the whole metadata, so the members this script does not set (the links and the
+licence text, kista spec 0050) are sent back as they were read. Before any upload the summary and
+the icon are checked against the bounds kista answers with the entry's metadata (its settings),
+or kista's defaults, said so, when there is none to read (the entry's first publication, a kista
+before spec 0050, a dry run).
 
 Each request is signed with the publisher's SSH key (kista spec 0023), from the environment variable
 --key-env names: the private key itself, its base64, or a file holding it. The key is written to a
@@ -32,7 +44,9 @@ private file of its own (mode 0600, LF endings, a final newline: CI secret store
 ssh-keygen then fails), removed at the end, and never printed. The request carries Kista-Statement
 (the method, the path and query, the body's SHA-256 and the time) and Kista-Signature (ssh-keygen
 -Y sign -n kista-request@v1 over it); a retry signs again. --check signs a whoami instead, to test
-the key and its grants; --dry-run prints the statements and the key's fingerprint, sending nothing.
+the key and its publish grant (without a channel: the catalogue's; on the channel, with --channel)
+and name the source it publishes as; --dry-run prints the statements and the key's fingerprint,
+sending nothing.
 
 The URL must be https (http only to a loopback address), and redirects are refused. 201 is published
 and 200 already published with the same body; 408, 5xx, a broken connection and a 429 for a busy
@@ -79,13 +93,21 @@ PROBLEM = "urn:kista:problem:"
 # a 429 of these types clears only when room is made in kista: a client stops (kista specs 0033, 0038)
 STOP_TYPES = ("catalogue-full", "tenant-limit")
 PNG = b"\x89PNG\r\n\x1a\n"
-MAX_ICON = 256 * 1024
-MAX_SUMMARY = 160  # code points, after NFC (kista's CheckSummary)
-MAX_MARKS = 4  # combining marks after a character
+# an entry's metadata bounds are kista's settings (its metadata block, spec 0050), answered with the
+# entry's metadata as limits; these are their defaults, taken when kista answers none
+DEFAULT_LIMITS = {"summary_max": 160, "icon_max_size": 256 * 1024, "icon_min_side": 64, "icon_max_side": 512}
+MAX_MARKS = 4  # combining marks after a character (kista's rule for a summary, not a setting)
 FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}  # printable, but show nothing
 # kista takes a signed request within five minutes of its signed-at: a stale write waits at most so long
 STALE_WAIT = 310
 STALE_TRIES = 20  # and at most so many tries (a write of the same second waits a second each)
+# an entry's metadata members this script does not set, sent back as read (kista spec 0050): kista's
+# write replaces the whole metadata, clearing a member left out
+KEPT_META = ("docs", "homepage", "repository", "license")
+PUBLISHER = "publisher:"  # a publisher's source, as kista names it: publisher:<name>
+DEPRECATED_CHANNEL = ("--channel is deprecated: kista's spec 0053 phase 4d removes the channel's publication route. "
+                      "Publish into the catalogue (leave out --channel), with a publish grant on the name without a "
+                      "channel, and have the channel follow the publisher")
 
 
 class Refused(Exception):
@@ -106,12 +128,10 @@ def problem_type(text):
 
 
 def check_summary(text):
-    """A summary as kista stores it (spec 0036): trimmed, NFC; at most 160 code points, each printable
-    or a space, at most 4 combining marks after a character, no invisible filler. kista decides; this
-    refuses before anything is published."""
+    """A summary as kista stores it (spec 0036): trimmed, NFC; each code point printable or a space,
+    at most 4 combining marks after a character, no invisible filler (its length is check_limits').
+    kista decides; this refuses before anything is published."""
     s = unicodedata.normalize("NFC", text.strip())
-    if len(s) > MAX_SUMMARY:
-        raise Refused(f"the summary is at most {MAX_SUMMARY} characters (this one has {len(s)})")
     marks = 0
     for c in s:
         cat = unicodedata.category(c)
@@ -336,22 +356,44 @@ def wait_for(headers, attempt):
 
 
 def build_answer(text):
-    """A catalogue build's answer: its note (" (held until <time>)" for a held build, "" otherwise) and
-    the publisher that published it (its id, "" when not named)."""
+    """A catalogue publication's answer (kista spec 0053 phase 4c): its note (a held build's, "" for
+    none), the build's source as kista names it ("" when not named), the channels it is placed in,
+    [(channel, state)] ([] for none) or None when the answer leaves them out (kista's placement pass
+    places it), and when it was revoked ("" for a build that is not)."""
     try:
         b = json.loads(text)
     except ValueError:
         b = None
     if not isinstance(b, dict):
-        return "", ""
-    note = " (held until %s)" % (b.get("available_at") or "its hold ends") if b.get("state") == "held" else ""
-    return note, b.get("publisher_id") or ""
+        return "", "", None, ""
+    # a publisher's hold keeps a build from placement by hand and promotion; it delays no automatic
+    # placement (kista spec 0053: the channel's delay does)
+    note = " (held from placement by hand and promotion until %s)" % (b.get("available_at") or "its hold ends") \
+        if b.get("state") == "held" else ""
+    source = b.get("source") if isinstance(b.get("source"), str) else ""
+    placed = b.get("placed")
+    if isinstance(placed, list):
+        placed = [(str(p.get("channel") or "?"), str(p.get("state") or "?")) for p in placed if isinstance(p, dict)]
+    else:
+        placed = None
+    revoked = b.get("revoked_at")
+    return note, source, placed, revoked if isinstance(revoked, str) and revoked else ""
+
+
+def placement(placed):
+    """Where a catalogue publication is placed, for its outcome (build_answer's placed)."""
+    if placed is None:
+        return "placement left to kista's placement pass"
+    if not placed:
+        return "placed in no channel yet"
+    return "placed in " + ", ".join(f"{c} ({s})" for c, s in placed)
 
 
 def publish(base, tenant, channel, visibility, signer, path, sleep=None):
-    """Posts one file, to a channel or (channel None) the catalogue; returns 'published' or 'already
-    published' (a held catalogue build says until when) and, for the catalogue, the id of the publisher
-    kista names in its answer; raises Refused (Stopped: no room) otherwise."""
+    """Posts one file, to the catalogue (channel None) or a channel; returns 'published' or 'already
+    published' (a held catalogue build says until when) and, for the catalogue, the build's source
+    and placements as kista answers them (build_answer's); raises Refused (Stopped: no room)
+    otherwise."""
     sleep = sleep or time.sleep
     name, version, platform = footer(path)
     url = release_url(base, tenant, channel, visibility, path)
@@ -365,8 +407,14 @@ def publish(base, tenant, channel, visibility, signer, path, sleep=None):
         try:
             with OPENER.open(req, timeout=TIMEOUT) as r:
                 if r.status in (200, 201):
-                    note, pub = build_answer(r.read(100000).decode("utf-8", "replace")) if channel is None else ("", "")
-                    return ("published" if r.status == 201 else "already published") + note, pub
+                    note, source, placed, revoked = build_answer(r.read(100000).decode("utf-8", "replace")) \
+                        if channel is None else ("", "", None, "")
+                    if revoked:
+                        # its key revoked (or its publisher removed) after it was placed: kista answers
+                        # the build again, and places it nowhere
+                        raise Refused(f"{name} {version} {platform}: revoked ({revoked}): no channel takes it again; "
+                                      "publish a new version")
+                    return ("published" if r.status == 201 else "already published") + note, source, placed
                 raise Refused(f"{name} {version} {platform}: kista answered {r.status}")
         except urllib.error.HTTPError as e:
             if 300 <= e.code < 400:
@@ -381,10 +429,17 @@ def publish(base, tenant, channel, visibility, signer, path, sleep=None):
                 sleep(wait_for(e.headers, attempt))
                 continue
             if e.code == 409 and kind == "held" and channel is not None:
-                why = ("the publisher has a hold, so it publishes into the catalogue only (--catalogue)"
+                why = ("the publisher has a hold, so it publishes into the catalogue only: leave out --channel"
                        if "has a hold" in text else
                        "this build is held (or revoked) in the catalogue: a channel administrator may place it early")
                 raise Refused(f"{name} {version} {platform}: kista answered 409 (held): {why}: {text}")
+            if e.code == 404:
+                # kista answers a request its grants do not cover 404, as anything it does not find
+                why = (f"the publisher may hold no publish grant on {name} without a channel, which the catalogue needs"
+                       if channel is None else
+                       "kista's spec 0053 phase 4d removes the channel's publication route: leave out --channel; or the "
+                       f"publisher holds no publish grant on {name} in {channel}")
+                raise Refused(f"{name} {version} {platform}: kista answered 404 ({why}: --check tests it): {text}")
             raise Refused(f"{name} {version} {platform}: kista answered {e.code}: {text}")
         except http.client.InvalidURL as e:
             raise Refused(f"{name} {version} {platform}: {e}")
@@ -394,40 +449,63 @@ def publish(base, tenant, channel, visibility, signer, path, sleep=None):
                 sleep(2 ** (attempt + 1))
                 continue
             # kista answers some refusals before it reads the file (a key it does not know, no grant,
-            # a publisher with a hold on a channel), and closes: a large upload then sees only the close
+            # a publisher with a hold on a channel's route), and closes: a large upload then sees only
+            # the close
             raise Refused(f"{name} {version} {platform}: no answer ({getattr(e, 'reason', e)}); kista may have refused it "
                           "before reading the file: --check tests the key and its grant"
-                          + ("" if channel is None else ", a publisher with a hold publishes with --catalogue")
+                          + ("" if channel is None else ", a channel's route refuses a publisher with a hold (leave out "
+                             "--channel)")
                           + ", or the file is over kista's size limit (413)")
     raise Refused(f"{name} {version} {platform}: no answer")
 
 
-def whoami(base, tenant, signer, sleep=None):
-    """A signed whoami: the key, its publishers and their grants, as kista sees them (its text). A busy
-    kista is retried as a publication is."""
+def read(url, signer, what, sleep=None, missing=False):
+    """A signed GET's answer (its text); with missing, None for a 404. A busy kista is retried as a
+    publication is; what names the read in a refusal."""
     sleep = sleep or time.sleep
-    url = f"{base}/api/v1/tenants/{seg(tenant)}/whoami"
     for attempt in range(RETRIES + 1):
         # signed for each attempt: a retry never outlives its signed-at
         req = urllib.request.Request(url, method="GET", headers=signed_headers(signer, "GET", url, b""))
         try:
             with OPENER.open(req, timeout=60) as r:
-                return r.read(100000).decode("utf-8", "replace")
+                return r.read(1000000).decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             with e:
                 body = (e.read(2000) if e.fp else b"").decode("utf-8", "replace").strip() or str(e.reason)
+            if e.code == 404 and missing:
+                return None
             if (e.code == 408 or e.code == 429 and problem_type(body) not in STOP_TYPES or e.code >= 500) and attempt < RETRIES:
                 sleep(wait_for(e.headers, attempt))
                 continue
-            raise Refused(f"whoami: kista answered {e.code}: {body}")
+            raise Refused(f"{what}: kista answered {e.code}: {body}")
         except http.client.InvalidURL as e:
-            raise Refused(f"whoami: {e}")
+            raise Refused(f"{what}: {e}")
         except (OSError, http.client.HTTPException) as e:
             if attempt < RETRIES:
                 sleep(2 ** (attempt + 1))
                 continue
-            raise Refused(f"whoami: {getattr(e, 'reason', e)}")
-    raise Refused("whoami: no answer")
+            raise Refused(f"{what}: {getattr(e, 'reason', e)}")
+    raise Refused(f"{what}: no answer")
+
+
+def whoami(base, tenant, signer, sleep=None):
+    """A signed whoami: the key, its publisher and its grants, as kista sees them (its text)."""
+    return read(f"{base}/api/v1/tenants/{seg(tenant)}/whoami", signer, "whoami", sleep)
+
+
+def entry_meta(base, tenant, source, name, signer, sleep=None):
+    """An entry's metadata as kista answers it (a dict), None when kista has no entry of the source
+    for the name (its first publication)."""
+    text = read(meta_url(base, tenant, source, name), signer, f"{name} metadata", sleep, missing=True)
+    if text is None:
+        return None
+    try:
+        m = json.loads(text)
+    except ValueError:
+        m = None
+    if not isinstance(m, dict):
+        raise Refused(f"{name} metadata: kista's answer is not a JSON object")
+    return m
 
 
 def parsed(text):
@@ -450,51 +528,88 @@ def publishes(g, channel, name):
             and (not name or (g.get("extension") or "") in ("", name)))
 
 
-def check(base, tenant, signer, channel=None, catalogue=False, name=None):
-    """A signed whoami. With a channel, a publish grant there (or tenant-wide) is required too; with
-    catalogue, a tenant-wide publish grant, or a distributor's publisher (which needs none); with a
-    name, a grant reaching that extension."""
+def check(base, tenant, signer, channel=None, name=None):
+    """A signed whoami, and the publisher's publish grant: without a channel, one tenant-wide (the
+    catalogue's); with a channel (deprecated), one there or tenant-wide; with a name, one reaching
+    that extension. Returns whoami's text."""
     text = whoami(base, tenant, signer)
-    if channel or catalogue:
-        w = parsed(text)
-        grants = w.get("grants") or []
-        what = f" on {name}" if name else ""
-        if channel and not any(publishes(g, channel, name) for g in grants):
+    grants = parsed(text).get("grants") or []
+    what = f" on {name}" if name else ""
+    if channel:
+        if not any(publishes(g, channel, name) for g in grants):
             raise Refused(f"whoami: the publisher holds no publish grant{what} in {channel}: {text}")
-        if catalogue and not (any(publishes(g, "", name) for g in grants)
-                              or any(p.get("distributor") for p in w.get("publishers") or [])):
-            raise Refused(f"whoami: the publisher holds no tenant-wide publish grant{what}, which the catalogue needs: {text}")
+    elif not any(publishes(g, "", name) for g in grants):
+        raise Refused(f"whoami: the publisher holds no publish grant{what} without a channel, which the catalogue needs "
+                      f"(a grant on a channel does not reach it): {text}")
     return text
 
 
 def source_of(text):
-    """The catalogue source the key's builds land in, as kista names it: publisher-id:<id> of its
-    publisher (of the first by id, when the key is several publishers', as kista takes it)."""
-    ids = sorted(p.get("id") for p in parsed(text).get("publishers") or [] if p.get("id"))
-    if not ids:
-        raise Refused("whoami: the key names no publisher, so its catalogue entries cannot be named")
-    return "publisher-id:" + ids[0]
+    """The catalogue source the key's builds land in, as kista names it: publisher:<name> of the key's
+    publisher (a key is one publisher's in a tenant)."""
+    names = {p["publisher"] for p in parsed(text).get("publishers") or []
+             if isinstance(p, dict) and isinstance(p.get("publisher"), str) and p["publisher"]}
+    if len(names) != 1:
+        raise Refused("whoami: the key names %s, so its catalogue entries cannot be named"
+                      % ("no publisher" if not names else "several publishers (" + ", ".join(sorted(names)) + ")"))
+    return PUBLISHER + names.pop()
 
 
 def icon_of(path):
-    """An icon file's bytes: a PNG of at most 256 KiB whose IHDR is square, 64 to 512 pixels (kista
+    """An icon file's bytes: a PNG whose IHDR is square (its size and side are check_limits'; kista
     checks the rest: its chunks). A symbolic link is refused: the file is the caller's own."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 raise Refused(f"{path}: the icon is a regular file")
-            data = f.read(MAX_ICON + 1)
+            data = f.read()
     except OSError as e:
         raise Refused(f"{path}: {e.strerror}" + (" (a symbolic link is refused)" if os.path.islink(path) else ""))
     if not data.startswith(PNG) or data[12:16] != b"IHDR" or len(data) < 24:
         raise Refused(f"{path}: the icon is a PNG")
-    if len(data) > MAX_ICON:
-        raise Refused(f"{path}: the icon is at most 256 KiB")
     width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
-    if width != height or not 64 <= width <= 512:
-        raise Refused(f"{path}: the icon is square, 64 to 512 pixels a side (this one is {width}x{height})")
+    if width != height:
+        raise Refused(f"{path}: the icon is square (this one is {width}x{height})")
     return data
+
+
+def limits_of(meta):
+    """The bounds of an entry's metadata, from kista's answer with it (limits, kista spec 0050; meta
+    None: no answer), and the names of those it did not answer, taken at kista's defaults."""
+    got = (meta or {}).get("limits")
+    got = got if isinstance(got, dict) else {}
+    out, missing = {}, []
+    for k, default in DEFAULT_LIMITS.items():
+        v = got.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            out[k] = v
+        else:
+            out[k] = default
+            missing.append(k)
+    return out, missing
+
+
+def size_text(n):
+    """A size in bytes as kista's settings write it: KiB or MiB when whole."""
+    for unit, size in (("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if n % size == 0:
+            return f"{n // size} {unit}"
+    return f"{n} bytes"
+
+
+def check_limits(summary, icon, limits, whose):
+    """Refuses a summary (check_summary's) or an icon (icon_of's) beyond the limits (limits_of's);
+    whose names where they come from."""
+    if summary and len(summary) > limits["summary_max"]:
+        raise Refused(f"the summary is at most {limits['summary_max']} characters ({whose}; this one has {len(summary)})")
+    if icon:
+        if len(icon) > limits["icon_max_size"]:
+            raise Refused(f"the icon is at most {size_text(limits['icon_max_size'])} ({whose}; this one has {len(icon)} bytes)")
+        side = int.from_bytes(icon[16:20], "big")
+        if not limits["icon_min_side"] <= side <= limits["icon_max_side"]:
+            raise Refused(f"the icon is {limits['icon_min_side']} to {limits['icon_max_side']} pixels a side ({whose}; this "
+                          f"one is {side}x{side})")
 
 
 def signed_json(signer, method, url, payload):
@@ -530,9 +645,10 @@ def ahead(signed_at, now=None):
 def set_meta(base, tenant, source, name, signer, summary=None, icon=None, sleep=None, clock=None):
     """Sets a catalogue entry's summary and icon (kista spec 0036): reads the entry's metadata, merges
     (None keeps a field, "" or b"" clears it; an icon kista has already is kept by its hash, not sent
-    again), and writes it when it changes. summary is as kista stores it (check_summary's). Returns
-    'set' or 'unchanged'; raises Refused otherwise. A stale write is tried again for as long as kista
-    takes a signed request (STALE_WAIT); anything else as a publication is."""
+    again), and writes it when it changes, with the members it does not set (KEPT_META) as it read
+    them. summary is as kista stores it (check_summary's). Returns 'set' or 'unchanged'; raises
+    Refused otherwise. A stale write is tried again for as long as kista takes a signed request
+    (STALE_WAIT); anything else as a publication is."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     url = meta_url(base, tenant, source, name)
     new_icon = icon_sha = None
@@ -555,6 +671,9 @@ def set_meta(base, tenant, source, name, signer, summary=None, icon=None, sleep=
             if (want["summary"] or None) == (cur.get("summary") or None) and \
                     (want["icon"] or {}).get("sha256") == have_icon and "data" not in (want["icon"] or {}):
                 return "unchanged"
+            # kista's write replaces the whole metadata: what this script does not set goes back as it
+            # was read, and only the members the read has (a kista before spec 0050 refuses any other)
+            want.update((k, cur[k]) for k in KEPT_META if k in cur)
             signed_json(signer, "PUT", url, want)
             return "set"
         except urllib.error.HTTPError as e:
@@ -598,32 +717,38 @@ def set_meta(base, tenant, source, name, signer, summary=None, icon=None, sleep=
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Publish built DuckDB extensions to a kista channel or catalogue, signed with the "
+    ap = argparse.ArgumentParser(description="Publish built DuckDB extensions into a kista tenant's catalogue, signed with the "
                                              "publisher's key.")
     ap.add_argument("--url", required=True, help="the kista's public URL")
     ap.add_argument("--tenant", required=True)
     where = ap.add_mutually_exclusive_group()
-    where.add_argument("--channel", help="publish into this channel")
+    where.add_argument("--channel", help="deprecated: publish into this channel by its publication route, which kista's "
+                                         "spec 0053 phase 4d removes")
     where.add_argument("--catalogue", action="store_true",
-                       help="publish into the tenant's catalogue only (a publisher with a hold publishes so)")
+                       help="publish into the tenant's catalogue (the default)")
     ap.add_argument("--visibility", default="private", choices=["private", "public"])
     ap.add_argument("--name", help="only this extension's files")
     ap.add_argument("--postfix", help="only artifact directories ending -extension-<arch><postfix> (as artifact_postfix)")
     ap.add_argument("--key-env", default="KISTA_PUBLISHER_KEY",
                     help="the environment variable holding the publisher's private SSH key, its base64, or a file holding it")
     ap.add_argument("--entry-summary", help="the catalogue entry's summary, set after its builds (empty: cleared)")
-    ap.add_argument("--icon", help="the catalogue entry's icon, a square PNG of 64 to 512 pixels, set after its builds "
-                                   "(empty: cleared)")
+    ap.add_argument("--icon", help="the catalogue entry's icon, a square PNG within kista's limits (by default 64 to 512 "
+                                   "pixels, at most 256 KiB), set after its builds (empty: cleared)")
     ap.add_argument("--summary", help="a Markdown file to append the outcome to ($GITHUB_STEP_SUMMARY)")
     ap.add_argument("--check", action="store_true",
-                    help="sign a whoami: test the key, and with --channel or --catalogue its publish grant; publish nothing")
+                    help="sign a whoami: test the key and its publish grant (without a channel, or on --channel's), and "
+                         "name the source it publishes as; publish nothing")
     ap.add_argument("--dry-run", action="store_true", help="print the statements and the key's fingerprint, send nothing")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args(argv)
-    if not a.check and (not (a.channel or a.catalogue) or not a.paths):
-        ap.error("--channel or --catalogue, and at least one path, are required, unless --check")
+    if not a.check and not a.paths:
+        ap.error("at least one path is required, unless --check")
     base = a.url.rstrip("/")
-    channel = None if a.catalogue else a.channel
+    channel = a.channel or None
+    notes = []  # said once, after the outcomes
+    if channel:
+        print("warning: " + DEPRECATED_CHANNEL, file=sys.stderr)
+        notes.append(DEPRECATED_CHANNEL + ".")
     meta = a.entry_summary is not None or a.icon is not None
     try:
         check_url(base)
@@ -631,7 +756,7 @@ def main(argv=None):
         if not a.check and not found:
             raise Refused("no .duckdb_extension found")
         # the metadata is checked before anything is published: a bad value never leaves builds
-        # published and the job failed
+        # published and the job failed (its bounds once kista answers them, below)
         summary = None if a.entry_summary is None else check_summary(a.entry_summary)
         icon = None if a.icon is None else (icon_of(a.icon) if a.icon else b"")
         names = list(dict.fromkeys(extension_name(p) for p in found if not is_wasm(p)))
@@ -646,12 +771,46 @@ def main(argv=None):
     try:
         if a.check:
             try:
-                print(check(base, a.tenant, signer, a.channel, a.catalogue, a.name))
+                text = check(base, a.tenant, signer, channel, a.name)
             except Refused as e:
                 print(e, file=sys.stderr)
                 return 1
+            print(text)
+            try:
+                print("the key publishes as " + source_of(text), file=sys.stderr)
+            except Refused:
+                pass
             return 0
-        rows, failed, stopped, published, publisher = [], False, None, [], ""
+        # source: the publisher's source, as kista names it (publisher:<name>); unplaced, unanswered:
+        # catalogue publications kista placed in no channel, and those it left to its placement pass
+        rows, failed, stopped, published, source, unplaced, unanswered = [], False, None, [], "", False, False
+        if meta and names:
+            # the summary and the icon against the bounds kista answers with the entry's metadata (its
+            # settings), before anything is uploaded; kista's defaults without them
+            try:
+                if a.dry_run:
+                    limits, _ = limits_of(None)
+                    whose = "kista's default"
+                    notes.append("A dry run reads nothing from kista: the summary and the icon were checked against "
+                                 "kista's default limits.")
+                else:
+                    source = source_of(whoami(base, a.tenant, signer))
+                    cur = entry_meta(base, a.tenant, source, names[0], signer)
+                    limits, missing = limits_of(cur)
+                    whose = "kista's limit"
+                    if cur is None:
+                        whose = "kista's default: no entry yet"
+                        notes.append(f"kista has no entry of {source} for {names[0]} yet (its first publication): the "
+                                     "summary and the icon were checked against kista's default limits; kista checks "
+                                     "them again when they are written, after the builds.")
+                    elif missing:
+                        whose = "kista's default: kista answered no limits"
+                        notes.append(f"kista answered no {', '.join(missing)} for {source}'s {names[0]} (a kista before "
+                                     "its spec 0050): the summary and the icon were checked against kista's defaults.")
+                check_limits(summary, icon, limits, whose)
+            except Refused as e:
+                print(e, file=sys.stderr)
+                return 1
 
         def who(path):
             """A row's first three cells: the build's name, version and platform, or its path."""
@@ -676,10 +835,13 @@ def main(argv=None):
                     rows.append((name, version, platform, "dry run: would be signed by " + signer.fingerprint))
                     published.append(name)
                     continue
-                outcome, pub = publish(base, a.tenant, channel, a.visibility, signer, path)
+                outcome, src, placed = publish(base, a.tenant, channel, a.visibility, signer, path)
+                if channel is None:
+                    outcome += "; " + placement(placed)
+                    unplaced, unanswered = unplaced or placed == [], unanswered or placed is None
                 rows.append((name, version, platform, outcome))
                 published.append(name)
-                publisher = publisher or pub
+                source = src or source  # the answer's, else whoami's (the same publisher)
             except Stopped as e:
                 failed, stopped = True, "kista has no room (catalogue-full or tenant-limit): make room, then run again"
                 rows.append((*who(path), f"failed: {e}"))
@@ -687,9 +849,9 @@ def main(argv=None):
                 failed = True
                 rows.append((*who(path), f"failed: {e}"))
         if meta:
-            # the entry's source: the publisher kista named in a catalogue publication's answer, else
-            # (a channel's publication) the key's, from whoami
-            source = "publisher-id:" + publisher if publisher else None
+            # the entry's source: the one kista named in a catalogue publication's answer, else (a
+            # channel's publication, or an answer without it) the key's publisher, read by whoami before
+            # the uploads
             for name in names:
                 what = "summary and icon" if a.entry_summary is not None and a.icon is not None else \
                     "summary" if a.entry_summary is not None else "icon"
@@ -703,7 +865,6 @@ def main(argv=None):
                     rows.append((name, "", "metadata", f"dry run: its {what} would be read, merged and written"))
                     continue
                 try:
-                    source = source or source_of(whoami(base, a.tenant, signer))
                     outcome = set_meta(base, a.tenant, source, name, signer, summary, icon)
                     rows.append((name, "", "metadata", f"{what}: {outcome}"))
                 except Stopped as e:
@@ -712,14 +873,29 @@ def main(argv=None):
                 except Refused as e:
                     failed = True
                     rows.append((name, "", "metadata", f"failed: {e}"))
+        if unplaced:
+            # built last, naming the source the answers (or whoami, for the metadata) named; the notes
+            # are Markdown too (the job summary): a <word> outside backticks would vanish there
+            notes.append("Placed in no channel yet: a channel's delay, a manual rule or follow, or a DuckDB version the "
+                         "channel does not serve keeps a build out; or no channel takes "
+                         f"{source or 'the publisher'}'s builds, and a tenant administrator makes one follow the publisher "
+                         f"(`kista admin channel follow {a.tenant}/<channel> {source or PUBLISHER + '<name>'}`) or names "
+                         "it in a rule of the extension.")
+        if unanswered:
+            notes.append("kista answered without the placements (a placement failed, or they could not be read): its "
+                         "placement pass places the builds shortly.")
         for r in rows:
             print("\t".join(r))
+        for n in notes:
+            print(n)
         if a.summary:
             where = f"{a.tenant}/{channel}" if channel else f"{a.tenant} catalogue"
             with open(a.summary, "a") as f:
                 f.write(f"### kista: {base} {where}\n\n| extension | version | platform | outcome |\n| --- | --- | --- | --- |\n")
                 for r in rows:
                     f.write("| " + " | ".join(x.replace("|", "\\|") for x in r) + " |\n")
+                for n in notes:
+                    f.write("\n" + n + "\n")
         return 1 if failed else 0
     finally:
         signer.close()
