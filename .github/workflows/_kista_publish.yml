@@ -54,7 +54,7 @@ on:
         type: string
         default: ""
       icon:
-        description: the icon of the publisher's catalogue entry, a square PNG of 64 to 512 pixels at a path of the calling repository; empty leaves it as it is
+        description: the icon of the publisher's catalogue entry, a square PNG within kista's limits (by default 64 to 512 pixels, at most 256 KiB) at a path of the calling repository; empty leaves it as it is
         required: false
         type: string
         default: ""
@@ -106,7 +106,9 @@ jobs:
             echo "::error::catalogue: false needs a channel (deprecated); leave both out to publish into the catalogue"; exit 1
           fi
           if [ -n "$KISTA_CHANNEL" ]; then
-            echo "::warning::channel is deprecated: kista's spec 0053 phase 4d removes the channel's publication route. Leave it empty to publish into the catalogue, with a publish grant on the name without a channel, and have the channel follow the publisher"
+            # catalogue is true by default: a channel set beside it is the deprecated route all the same
+            if [ "$KISTA_CATALOGUE" = true ]; then over=" It overrides catalogue: true: the builds go by the channel's route, not into the catalogue."; else over=""; fi
+            echo "::warning::channel is deprecated: kista's spec 0053 phase 4d removes the channel's publication route.$over Remove channel (and the KISTA_CHANNEL variable that sets it) to publish into the catalogue, with a publish grant on the name without a channel, and have the channel follow the publisher"
           fi
           # a path in the calling repository, as written: no pattern a sparse checkout would expand
           case "$KISTA_ICON" in
