@@ -32,6 +32,18 @@ DEFAULT_LIMITS = {"summary_max": 160, "license_max": 100, "url_max": 400, "icon_
 DEFAULT_LIMITS_KIT = {k: DEFAULT_LIMITS[k] for k in ("summary_max", "icon_max_size", "icon_min_side", "icon_max_side")}
 
 
+def tenant_whoami(fingerprint):
+    """kista's whoami for a key (its spec 0053 phase 5a-3): the tenant, its own source, the key."""
+    return {"tenant": "acme", "source": "tenant:acme", "key": {"id": "k1", "fingerprint": fingerprint}}
+
+
+def publisher_whoami(publishers=({"publisher": "ci", "id": "p1", "credential": "key:x"},),
+                     grants=({"principal": "publisher:ci", "verbs": ["publish"]},)):
+    """A kista's whoami for a key before its spec 0053 phase 5a-3 (kista fe6e841): the key's publisher
+    and its grants (by default a publish grant without a channel: the catalogue's)."""
+    return {"tenant": "acme", "provider": "key", "publishers": list(publishers), "grants": list(grants), "holds_admin": False}
+
+
 class _Clock:
     """The time module, with sleep recorded instead of slept, and the monotonic clock moved by it."""
 
@@ -66,7 +78,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     signed = []  # (method, path, body, Kista-Statement, Kista-Signature)
     retry_after = "0"
     whoami = {}
-    build = {}  # a catalogue publication's answer (kista spec 0053 phase 4c: its source and placements)
+    build = {}  # a publication's answer (kista spec 0053 phase 4c: its source and placements)
     meta = None  # the catalogue entry's metadata (kista's answer); None: no entry (404)
     members = ()  # the members a metadata write has (as kista: a write replaces them all; any other is refused)
     limits = None  # the bounds answered with the metadata (kista spec 0050); None: none (an older kista)
@@ -168,14 +180,13 @@ class Test(unittest.TestCase):
 
     def setUp(self):
         Fake.answers, Fake.requests, Fake.bodies, Fake.signed, Fake.retry_after = [], [], [], [], "0"
-        Fake.build = {"state": "available", "source": "publisher:ci", "placed": [{"channel": "prod", "state": "active"}]}
+        Fake.build = {"state": "available", "source": "tenant:acme", "placed": [{"channel": "prod", "state": "active"}]}
         # kista since spec 0050: the links and the licence text beside the summary and the icon
         Fake.members = ("summary", "icon", "docs", "homepage", "repository", "license")
         Fake.meta, Fake.puts, Fake.detail = {k: None for k in Fake.members}, [], ""
         Fake.limits, Fake.meanwhile, Fake.entry_on_post = dict(DEFAULT_LIMITS), [], False
-        # a publisher with a publish grant without a channel: the catalogue's
-        Fake.whoami = {"tenant": "acme", "provider": "key", "publishers": [{"publisher": "ci", "id": "p1", "credential": "key:x"}],
-                       "grants": [{"principal": "publisher:ci", "verbs": ["publish"]}]}
+        # one of the tenant's keys (kista spec 0053 phase 5a-3): it holds no grant
+        Fake.whoami = tenant_whoami(self.fingerprint)
         self.sleeps = []
         self.dir = tempfile.mkdtemp()
         # the key's private files go here, so a test sees what is left behind
@@ -209,14 +220,13 @@ class Test(unittest.TestCase):
                            input=text.encode("ascii"), capture_output=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def run_main(self, *paths, key=None, url=None, extra=(), where=()):
-        """main into the catalogue (where: --channel's), with a summary: its code and the summary; its stdout
-        in self.stdout."""
+    def run_main(self, *paths, key=None, url=None, extra=()):
+        """main, with a summary: its code and the summary; its stdout in self.stdout."""
         os.environ["KISTA_PUBLISHER_KEY"] = self.key if key is None else key
         summary = os.path.join(self.dir, "summary.md")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = kista_publish.main(["--url", (url or self.url) + "/", "--tenant", "acme", *where, "--summary", summary,
+            code = kista_publish.main(["--url", (url or self.url) + "/", "--tenant", "acme", "--summary", summary,
                                        *extra, *paths])
         self.stdout = out.getvalue()
         if not os.path.exists(summary):
@@ -253,7 +263,7 @@ class Test(unittest.TestCase):
         code, summary = self.run_main(self.dir)
         self.assertEqual(code, 0)
         self.assertEqual(len(Fake.requests), 2)
-        # into the catalogue, by default (kista spec 0053)
+        # into the catalogue (kista spec 0053)
         path, q, auth, n = Fake.requests[0]
         self.assertEqual(path, "/api/v1/tenants/acme/catalogue/extensions/myext/builds")
         self.assertEqual((q["version"], q["platform"], q["visibility"], auth, n), (["1.2.0"], ["linux_amd64"], ["private"], None, 1116))
@@ -267,7 +277,6 @@ class Test(unittest.TestCase):
         self.assertIn("| published; placed in prod (active) |", summary)
         self.assertIn("| already published; placed in prod (active) |", summary)
         self.assertIn("skipped: kista does not take wasm builds yet", summary)
-        self.assertNotIn("deprecated", summary)
 
     def test_retries(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
@@ -293,14 +302,8 @@ class Test(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.sleeps, [2, 4, 8])
         self.assertIn("failed", summary)
-        self.assertIn("--check tests the key and its grant, or the file is over kista's size limit (413)", summary)
-        # a channel's route (deprecated) also refuses a publisher with a hold
-        self.sleeps[:] = []
-        with contextlib.redirect_stderr(io.StringIO()):
-            code, summary = self.run_main(p, url="http://127.0.0.1:%d" % port, where=("--channel", "prod"))
-        self.assertEqual(code, 1)
-        self.assertIn("--check tests the key and its grant, a channel's route refuses a publisher with a hold (leave out "
-                      "--channel), or the file is over kista's size limit (413)", summary)
+        self.assertIn("kista may have refused it before reading the file: --check tests the key and the tenant, or the file is "
+                      "over kista's size limit (413)", summary)
 
     def test_redirect_refused(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
@@ -456,12 +459,10 @@ class Test(unittest.TestCase):
         # a "/" in the tenant stays in its segment
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        url = kista_publish.release_url("https://k", "a/../b", "prod", "private", p)
-        self.assertTrue(url.startswith("https://k/api/v1/tenants/a%2F..%2Fb/channels/prod/"), url)
-        url = kista_publish.release_url("https://k", "a/../b", None, "private", p)
+        url = kista_publish.release_url("https://k", "a/../b", "private", p)
         self.assertTrue(url.startswith("https://k/api/v1/tenants/a%2F..%2Fb/catalogue/extensions/myext/builds?"), url)
-        self.assertEqual(kista_publish.meta_url("https://k", "acme", "publisher:c/i", "myext"),
-                         "https://k/api/v1/tenants/acme/catalogue/publisher:c%2Fi/extensions/myext/meta")
+        self.assertEqual(kista_publish.meta_url("https://k", "acme", "tenant:a/b", "myext"),
+                         "https://k/api/v1/tenants/acme/catalogue/tenant:a%2Fb/extensions/myext/meta")
 
     def check_main(self, *args):
         """main with --check and args: its code, stdout and stderr."""
@@ -472,58 +473,74 @@ class Test(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_check(self):
-        # the catalogue's, by default: a publish grant without a channel; the source the key publishes as
+        # a key of the tenant (kista spec 0053 phase 5a-3): kista names the tenant's source and this key;
+        # no grant is looked for, whatever the name
+        for args in [(), ("--name", "myext")]:
+            Fake.signed = []
+            code, out, err = self.check_main(*args)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(Fake.signed[0][:3], ("GET", "/api/v1/tenants/acme/whoami", b""))
+            self.verify(*Fake.signed[0])
+            self.assertIn('"source": "tenant:acme"', out)
+            self.assertEqual(err, "the key publishes as tenant:acme\n")
+        # kista names another key, no key, or no tenant's source: refused
+        for whoami, says in [(dict(tenant_whoami("SHA256:other")), "kista names the key SHA256:other, not this one (%s)"
+                              % self.fingerprint),
+                             (dict(tenant_whoami(self.fingerprint), key=None), "kista names the key None, not this one"),
+                             (dict(tenant_whoami(self.fingerprint), key="k1"), "kista names the key None, not this one"),
+                             (dict(tenant_whoami(self.fingerprint), source="publisher:ci"), "kista names no tenant's source"),
+                             ({k: v for k, v in tenant_whoami(self.fingerprint).items() if k != "source"},
+                              "kista names no tenant's source")]:
+            Fake.whoami = whoami
+            code, out, err = self.check_main()
+            self.assertEqual((code, out), (1, ""), whoami)
+            self.assertIn(says, err)
+        # a key kista does not know (or an expired one, or a skewed clock): one request, the answer named
+        Fake.answers, Fake.requests = [401], []
+        code, _, err = self.check_main()
+        self.assertEqual((code, len(Fake.requests)), (1, 1))
+        self.assertIn("whoami: kista answered 401 (the key is not one of the tenant's publisher keys, or it expired, or this "
+                      "clock is more than five minutes from kista's: kista's answer names the key it found and its clock)", err)
+        # a tenant kista does not know
+        Fake.answers = [404]
+        code, _, err = self.check_main()
+        self.assertEqual(code, 1)
+        self.assertIn("whoami: kista answered 404 (no tenant acme, or it is suspended)", err)
+
+    def test_check_older_kista(self):
+        # a kista before its spec 0053 phase 5a-3 (kista fe6e841): whoami names the key's publisher and
+        # its grants, and no key: the publisher needs a publish grant without a channel (the catalogue's)
+        Fake.whoami = publisher_whoami()
         code, out, err = self.check_main()
         self.assertEqual(code, 0, err)
-        self.assertEqual(Fake.signed[0][:3], ("GET", "/api/v1/tenants/acme/whoami", b""))
-        self.verify(*Fake.signed[0])
         self.assertIn('"provider": "key"', out)
         self.assertEqual(err, "the key publishes as publisher:ci\n")
         for grants in ([], [{"verbs": ["publish"], "channel": "prod"}], [{"verbs": ["promote"]}]):
-            Fake.whoami = {"publishers": [{"publisher": "ci", "id": "p1"}], "grants": grants}
-            code, _, err = self.check_main()
-            self.assertEqual(code, 1, grants)
+            Fake.whoami = publisher_whoami(grants=grants)
+            code, out, err = self.check_main()
+            self.assertEqual((code, out), (1, ""), grants)
             self.assertIn("no publish grant without a channel, which the catalogue needs (a grant on a channel does not reach "
                           "it)", err)
-        # with a channel (deprecated): a publish grant there, or one for the whole tenant
-        Fake.whoami = {"publishers": [{"publisher": "ci", "id": "p1"}], "grants": [{"verbs": ["publish"], "channel": "prod"}]}
-        code, _, err = self.check_main("--channel", "prod")
-        self.assertEqual(code, 0, err)
-        self.assertIn("warning: --channel is deprecated: kista's spec 0053 phase 4d removes the channel's publication route", err)
-        for grants in ([], [{"verbs": ["publish"], "channel": "staging"}], [{"verbs": ["promote"], "channel": "prod"}]):
-            Fake.whoami = {"grants": grants}
-            code, _, err = self.check_main("--channel", "prod")
-            self.assertEqual(code, 1, grants)
-            self.assertIn("no publish grant in prod", err)
+        # a distributor (gone since kista's spec 0053 phase 2) is no exception
+        Fake.whoami = publisher_whoami(publishers=[{"publisher": "ci", "id": "p1", "distributor": "enterest"}], grants=[])
+        self.assertEqual(self.check_main()[0], 1)
+        # a whoami naming no publisher passes on its grant, naming no source
         Fake.whoami = {"grants": [{"verbs": ["publish"]}]}
-        self.assertEqual(self.check_main("--channel", "prod")[0], 0)
-        # a key kista does not know: one request, the answer named
-        Fake.answers, Fake.requests = [401], []
-        code, _, err = self.check_main()
-        self.assertEqual(code, 1)
-        self.assertIn("kista answered 401", err)
-        self.assertEqual(len(Fake.requests), 1)
+        self.assertEqual(self.check_main()[::2], (0, ""))
 
-    def test_channel_deprecated(self):
-        # --channel publishes by the channel's route while kista has it, and warns: kista's phase 4d removes it
+    def test_channel_removed(self):
+        # --channel and --catalogue are gone (kista's spec 0053 phase 4d removed the channel's route):
+        # argparse refuses them, before anything is sent
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            code, summary = self.run_main(p, where=("--channel", "prod"))
-        self.assertEqual(code, 0)
-        self.assertEqual(Fake.requests[0][0], "/api/v1/tenants/acme/channels/prod/extensions/myext/releases")
-        self.verify(*Fake.signed[0])
-        self.assertIn("warning: --channel is deprecated: kista's spec 0053 phase 4d removes the channel's publication route",
-                      err.getvalue())
-        self.assertIn("### kista: %s acme/prod" % self.url, summary)
-        self.assertIn("| myext | 1.2.0 | linux_amd64 | published |", summary)  # a channel's route answers no placements
-        self.assertIn("\n--channel is deprecated: kista's spec 0053 phase 4d removes the channel's publication route. Publish "
-                      "into the catalogue (leave out --channel)", summary)
-        # --catalogue, the default, is still taken
-        Fake.requests = []
-        code, summary = self.run_main(p, where=("--catalogue",))
-        self.assertEqual((code, Fake.requests[0][0]), (0, "/api/v1/tenants/acme/catalogue/extensions/myext/builds"))
+        os.environ["KISTA_PUBLISHER_KEY"] = self.key
+        for args in (["--channel", "prod", p], ["--catalogue", p], ["--channel", "prod", "--check"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+                kista_publish.main(["--url", self.url, "--tenant", "acme", *args])
+            self.assertEqual(e.exception.code, 2, args)
+            self.assertIn("unrecognized arguments: " + args[0], err.getvalue())
+        self.assertEqual(Fake.requests, [])
         # a path is needed, unless --check
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             kista_publish.main(["--url", self.url, "--tenant", "acme"])
@@ -535,33 +552,32 @@ class Test(unittest.TestCase):
         os.environ["KISTA_PUBLISHER_KEY"] = self.key
         summary = os.path.join(self.dir, "summary.md")
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = kista_publish.main(["--url", self.url, "--tenant", "acme", "--channel", "prod", "--summary", summary, "--dry-run", p])
+            code = kista_publish.main(["--url", self.url, "--tenant", "acme", "--summary", summary, "--dry-run", p])
         self.assertEqual((code, Fake.requests), (0, []))
-        self.assertIn("kista-request v1\nmethod POST\npath /api/v1/tenants/acme/channels/prod/extensions/myext/releases?", out.getvalue())
+        self.assertIn("kista-request v1\nmethod POST\npath /api/v1/tenants/acme/catalogue/extensions/myext/builds?", out.getvalue())
         with open(summary) as f:
             self.assertIn("dry run: would be signed by " + self.fingerprint, f.read())
 
     def test_failures(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
+        said = {}
         for status in [400, 409, 401, 404]:
             Fake.answers, Fake.requests = [status], []
-            code, summary = self.run_main(p)
+            code, said[status] = self.run_main(p)
             self.assertEqual(code, 1, status)
             self.assertEqual(len(Fake.requests), 1)
-            self.assertIn("kista answered %d" % status, summary)
-        # kista answers a publication its grants do not cover 404: the catalogue needs a grant without a channel
-        self.assertIn("kista answered 404 (the publisher may hold no publish grant on myext without a channel, which the "
-                      "catalogue needs: --check tests it)", summary)
-        self.assertNotIn("phase 4d", summary)
-        # on a channel's route (deprecated) a 404 may be the route gone: kista's phase 4d removes it
-        Fake.answers = [404]
-        with contextlib.redirect_stderr(io.StringIO()):
-            code, summary = self.run_main(p, where=("--channel", "prod"))
-        self.assertEqual(code, 1)
-        self.assertIn("kista answered 404 (kista's spec 0053 phase 4d removes the channel's publication route: leave out "
-                      "--channel; or the publisher holds no publish grant on myext in prod: --check tests it)", summary)
-        self.assertNotIn("which the catalogue needs", summary)
+            self.assertIn("kista answered %d" % status, said[status])
+        # a key kista does not take: which, told apart by kista's answer
+        self.assertIn("kista answered 401 (the key is not one of the tenant's publisher keys, or it expired, or this clock is "
+                      "more than five minutes from kista's: kista's answer names the key it found and its clock; --check "
+                      "tests it)", said[401])
+        # a key publishes any name of its tenant: a 404 is the tenant, or the route; a kista before its
+        # spec 0053 phase 5a-3 also answers it to a publisher without a publish grant
+        self.assertIn("kista answered 404 (no tenant acme, or it is suspended, or this kista has no catalogue route; a kista "
+                      "before its spec 0053 phase 5a-3 also answers 404 to a key whose publisher holds no publish grant on "
+                      "myext without a channel: --check tests it)", said[404])
+        self.assertNotIn("--check tests it", said[400] + said[409])
         Fake.answers, Fake.requests = [503] * 4, []
         self.assertEqual(self.run_main(p)[0], 1)
         self.assertEqual(len(Fake.requests), 4)
@@ -581,7 +597,7 @@ class Test(unittest.TestCase):
     def test_catalogue(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        Fake.build = {"state": "held", "available_at": "2026-10-31T10:00:00Z", "source": "publisher:ci", "placed": []}
+        Fake.build = {"state": "available", "source": "tenant:acme", "placed": []}
         code, summary = self.run_main(p, extra=["--visibility", "public"])
         self.assertEqual(code, 0)
         path, q, auth, _ = Fake.requests[0]
@@ -589,17 +605,19 @@ class Test(unittest.TestCase):
         self.assertEqual((q["version"], q["platform"], q["visibility"], auth), (["1.2.0"], ["linux_amd64"], ["public"], None))
         self.verify(*Fake.signed[0])
         self.assertIn("### kista: %s acme catalogue" % self.url, summary)
-        # a hold keeps it from placement by hand and promotion only (kista spec 0053)
-        self.assertIn("| published (held from placement by hand and promotion until 2026-10-31T10:00:00Z); placed in no channel "
-                      "yet |", summary)
+        self.assertIn("| published; placed in no channel yet |", summary)
         # an available build, and one the source has already
-        Fake.build, Fake.answers, Fake.requests = {"state": "available", "source": "publisher:ci", "placed": []}, [201, 200], []
+        Fake.answers, Fake.requests = [201, 200], []
         code, summary = self.run_main(p, p)
         self.assertIn("| published; placed in no channel yet |", summary)
         self.assertIn("| already published; placed in no channel yet |", summary)
-        # --channel and --catalogue are one or the other
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            kista_publish.main(["--url", self.url, "--tenant", "acme", "--channel", "prod", "--catalogue", p])
+        # a kista before its spec 0053 phase 5a-3: a publisher's hold keeps a build from placement by
+        # hand and promotion only
+        Fake.build = {"state": "held", "available_at": "2026-10-31T10:00:00Z", "source": "publisher:ci", "placed": []}
+        code, summary = self.run_main(p)
+        self.assertEqual(code, 0)
+        self.assertIn("| published (held from placement by hand and promotion until 2026-10-31T10:00:00Z); placed in no channel "
+                      "yet |", summary)
 
     def test_placed(self):
         # where kista placed each build (spec 0053 phase 4c): its channels, none yet, or left to its pass
@@ -609,7 +627,7 @@ class Test(unittest.TestCase):
             os.makedirs(d)
             paths.append(os.path.join(d, "myext.duckdb_extension"))
             extension(paths[-1], arch)
-        Fake.build = {"state": "available", "source": "publisher:ci",
+        Fake.build = {"state": "available", "source": "tenant:acme",
                       "placed": [{"channel": "prod", "state": "active"}, {"channel": "staging", "state": "deprecated"}]}
         code, summary = self.run_main(paths[0])
         self.assertEqual(code, 0)
@@ -623,13 +641,23 @@ class Test(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("| already published; placed in no channel yet |", summary)
         note = ("Placed in no channel yet: a channel's delay, a manual rule or follow, or a DuckDB version the channel does "
-                "not serve keeps a build out; or no channel takes publisher:ci's builds, and a tenant administrator makes one "
-                "follow the publisher (`kista admin channel follow acme/<channel> publisher:ci`) or names it in a rule of the "
+                "not serve keeps a build out; or no channel takes tenant:acme's builds, and a tenant administrator makes one "
+                "follow them (`kista admin channel follow acme/<channel> tenant:acme`) or names the source in a rule of the "
                 "extension.")
         self.assertIn("\n" + note + "\n", summary)
         self.assertIn(note + "\n", self.stdout)
+        # an answer naming no source, and no metadata to read whoami for: the tenant's own source
+        Fake.build, Fake.answers, Fake.requests = {"state": "available", "placed": []}, [200], []
+        code, summary = self.run_main(paths[0])
+        self.assertEqual((code, len(Fake.requests)), (0, 1))
+        self.assertIn("\n" + note + "\n", summary)
+        # a kista before its spec 0053 phase 5a-3 names the publisher's source: the note follows it
+        Fake.build = {"state": "available", "source": "publisher:ci", "placed": []}
+        code, summary = self.run_main(paths[0])
+        self.assertIn("or no channel takes publisher:ci's builds, and a tenant administrator makes one follow them (`kista "
+                      "admin channel follow acme/<channel> publisher:ci`)", summary)
         # left out of the answer: kista's placement pass places it; said once for the run
-        del Fake.build["placed"]
+        Fake.build = {"state": "available", "source": "tenant:acme"}
         code, summary = self.run_main(self.dir)
         self.assertEqual(code, 0)
         self.assertIn("| myext | 1.2.0 | linux_amd64 | published; placement left to kista's placement pass |", summary)
@@ -637,8 +665,8 @@ class Test(unittest.TestCase):
         self.assertEqual(summary.count("kista answered without the placements (a placement failed, or they could not be "
                                        "read): its placement pass places the builds shortly."), 1)
         self.assertNotIn("Placed in no channel yet", summary)
-        # an answer naming no source: the note names the publisher whoami named for the entry's metadata
-        Fake.build = {"state": "available", "placed": []}
+        # an answer naming no source: the note names the source whoami named for the entry's metadata
+        Fake.build, Fake.whoami = {"state": "available", "placed": []}, publisher_whoami()
         code, summary = self.run_main(paths[0], extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 0, summary)
         self.assertIn("or no channel takes publisher:ci's builds", summary)
@@ -648,11 +676,11 @@ class Test(unittest.TestCase):
         self.assertEqual(kista_publish.build_answer('{"placed": "prod", "source": 7, "revoked_at": 1}'), ("", "", None, ""))
 
     def test_revoked(self):
-        # a build kista revoked (its key or its publisher removed after it was placed) answers again,
-        # placed nowhere: no channel takes it again, and the run fails
+        # a build kista revoked (its key removed with its held builds purged, after it was placed)
+        # answers again, placed nowhere: no channel takes it again, and the run fails
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        Fake.build = {"state": "available", "source": "publisher:ci", "placed": [], "revoked_at": "2026-12-01T10:00:00Z"}
+        Fake.build = {"state": "available", "source": "tenant:acme", "placed": [], "revoked_at": "2026-12-01T10:00:00Z"}
         Fake.answers = [200, 200, 200]  # whoami, the entry's limits, the publication
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 1)
@@ -661,21 +689,6 @@ class Test(unittest.TestCase):
         self.assertIn("not set: no build of myext was published", summary)
         self.assertEqual(Fake.puts, [])
         self.assertNotIn("Placed in no channel yet", summary)
-
-    def test_held_on_a_channel(self):
-        p = os.path.join(self.dir, "myext.duckdb_extension")
-        extension(p)
-        # kista's two causes, told apart by its text: the publisher has a hold, or the build is held
-        Fake.detail = "the publisher has a hold (24h): it publishes into the catalogue"
-        Fake.answers = [(409, "held")]
-        with contextlib.redirect_stderr(io.StringIO()):
-            code, summary = self.run_main(p, where=("--channel", "prod"))
-        self.assertEqual((code, len(Fake.requests)), (1, 1))
-        self.assertIn("the publisher has a hold, so it publishes into the catalogue only: leave out --channel", summary)
-        Fake.detail, Fake.answers = "myext 1.2.0 linux_amd64 is held until 2026-10-31T10:00:00Z", [(409, "held")]
-        with contextlib.redirect_stderr(io.StringIO()):
-            code, summary = self.run_main(p, where=("--channel", "prod"))
-        self.assertIn("this build is held (or revoked) in the catalogue", summary)
 
     def test_stops_without_room(self):
         # a 429 typed catalogue-full or tenant-limit is not retried, and nothing more is sent
@@ -709,7 +722,7 @@ class Test(unittest.TestCase):
         # publication's answer names
         code, summary = self.run_main(p, extra=["--entry-summary", "Geometry tools", "--icon", icon])
         self.assertEqual(code, 0, summary)
-        M = "/api/v1/tenants/acme/catalogue/publisher:ci/extensions/myext/meta"
+        M = "/api/v1/tenants/acme/catalogue/tenant:acme/extensions/myext/meta"
         self.assertEqual([(m, path) for m, path, *_ in Fake.signed],
                          [("GET", "/api/v1/tenants/acme/whoami"), ("GET", M), ("POST", Fake.signed[2][1]), ("GET", M), ("PUT", M)])
         for signed in Fake.signed:
@@ -789,7 +802,7 @@ class Test(unittest.TestCase):
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 0, summary)
         self.assertIn("summary: set", summary)
-        self.assertIn("kista has no entry of publisher:ci for myext yet (its first publication): the summary and the icon were "
+        self.assertIn("kista has no entry of tenant:acme for myext yet (its first publication): the summary and the icon were "
                       "checked against kista's default limits; kista checks them again when they are written, after the builds.",
                       summary)
         # a kista before its spec 0050 answers no limits
@@ -801,7 +814,7 @@ class Test(unittest.TestCase):
                       err.getvalue())
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo2"])
         self.assertEqual(code, 0, summary)
-        self.assertIn("kista answered no summary_max, icon_max_size, icon_min_side, icon_max_side for publisher:ci's myext (a "
+        self.assertIn("kista answered no summary_max, icon_max_size, icon_min_side, icon_max_side for tenant:acme's myext (a "
                       "kista before its spec 0050): the summary and the icon were checked against kista's defaults.", summary)
         # a dry run reads nothing
         Fake.requests = []
@@ -841,7 +854,7 @@ class Test(unittest.TestCase):
         Fake.meta = None
         code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
         self.assertEqual(code, 1)
-        self.assertIn("no catalogue entry of publisher:ci for myext", summary)
+        self.assertIn("no catalogue entry of tenant:acme for myext", summary)
 
     def test_entry_metadata_only_after_its_builds(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
@@ -852,12 +865,19 @@ class Test(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("not set: no build of myext was published", summary)
         self.assertEqual(len(Fake.requests), 3)
-        # on a channel's publication too
-        Fake.answers, Fake.requests = [200, 200, 400], []
-        with contextlib.redirect_stderr(io.StringIO()):
-            code, summary = self.run_main(p, where=("--channel", "prod"), extra=["--entry-summary", "Geo"])
-        self.assertEqual((code, len(Fake.requests)), (1, 3))
-        self.assertIn("not set: no build of myext was published", summary)
+
+    def test_entry_metadata_unauthorized(self):
+        # a key kista stops taking between the build and its metadata (removed, expired): named
+        p = os.path.join(self.dir, "myext.duckdb_extension")
+        extension(p)
+        # whoami and the limits' read, the build, then the metadata's read
+        Fake.answers = [200, 200, 201, 401]
+        code, summary = self.run_main(p, extra=["--entry-summary", "Geo"])
+        self.assertEqual(code, 1)
+        self.assertIn("| myext |  | metadata | failed: myext metadata: kista answered 401 (the key is not one of the tenant's "
+                      "publisher keys, or it expired, or this clock is more than five minutes from kista's", summary)
+        self.assertEqual(len(Fake.requests), 4)
+        self.assertEqual(Fake.puts, [])
 
     def test_icon_checked_first(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
@@ -890,22 +910,6 @@ class Test(unittest.TestCase):
                 self.assertEqual(self.run_main(p, extra=["--icon", path])[0], 1)
             self.assertIn(says, err.getvalue())
         self.assertEqual([m for m, *_ in Fake.signed], ["GET", "GET"] * 2)
-
-    def test_check_catalogue(self):
-        # --catalogue (the default) needs a publish grant without a channel, whatever else whoami says
-        def check(whoami, *args):
-            Fake.whoami = whoami
-            return self.check_main(*args)[0]
-        for args in [(), ("--catalogue",)]:
-            self.assertEqual(check({"publishers": [{"publisher": "ci", "id": "p1"}], "grants": [{"verbs": ["publish"]}]}, *args), 0)
-            self.assertEqual(check({"publishers": [{"publisher": "ci", "id": "p1"}],
-                                    "grants": [{"verbs": ["publish"], "channel": "prod"}]}, *args), 1)
-            # a distributor (gone since kista's spec 0053 phase 2) is no exception
-            self.assertEqual(check({"publishers": [{"publisher": "ci", "id": "p1", "distributor": "enterest"}], "grants": []},
-                                   *args), 1)
-        # a whoami naming no publisher passes on its grant, naming no source
-        Fake.whoami = {"grants": [{"verbs": ["publish"]}]}
-        self.assertEqual(self.check_main()[::2], (0, ""))
 
     def test_ahead(self):
         now = kista_publish.datetime.datetime(2026, 10, 30, 10, 0, 0, tzinfo=kista_publish.datetime.timezone.utc)
@@ -948,32 +952,52 @@ class Test(unittest.TestCase):
         self.assertIn("metadata: kista answered 400", summary)
 
     def test_metadata_source(self):
-        # the entry is publisher:<name> (kista spec 0053), never publisher-id:<id>, which kista removed:
-        # whoami names the key's one publisher before the uploads (for the entry's limits); a
-        # publication's answer names the source its build landed in
+        # the entry is the tenant's own, tenant:<name> (kista spec 0053 phase 5a-3): whoami names it
+        # before the uploads (for the entry's limits); a publication's answer names the source its
+        # build landed in
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
         W, B = "/api/v1/tenants/acme/whoami", "/api/v1/tenants/acme/catalogue/extensions/myext/builds"
         M = "/api/v1/tenants/acme/catalogue/%s/extensions/myext/meta"
-        Fake.whoami = {"publishers": [{"publisher": "geo-ci", "id": "p9"}]}
+        self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo"])[0], 0)
+        self.assertEqual([path for path, *_ in Fake.requests], [W, M % "tenant:acme", B] + [M % "tenant:acme"] * 2)
+        # an answer naming no source: whoami's, retried when kista is busy
+        Fake.requests, Fake.build = [], {"state": "available", "placed": []}
+        Fake.answers, Fake.retry_after = [(429, "rate-limited"), 503, 200], "4"
+        self.sleeps[:] = []
+        self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo2"])[0], 0)
+        self.assertEqual([path for path, *_ in Fake.requests], [W] * 3 + [M % "tenant:acme", B] + [M % "tenant:acme"] * 2)
+        self.assertEqual(self.sleeps, [4, 4])
+        # a source that is not a source's name: no entry is named, refused before any upload
+        for source in (None, "", 7):
+            Fake.requests, Fake.whoami = [], dict(tenant_whoami(self.fingerprint), source=source)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, summary = self.run_main(p, extra=["--entry-summary", "Geo3"])
+            self.assertEqual((code, [path for path, *_ in Fake.requests]), (1, [W]), source)
+            self.assertIn("whoami: kista's source is not a source's name", err.getvalue())
+        self.assertEqual(kista_publish.source_of(json.dumps(tenant_whoami(self.fingerprint))), "tenant:acme")
+
+    def test_metadata_source_older_kista(self):
+        # a kista before its spec 0053 phase 5a-3: the entry is the key's publisher's, publisher:<name>
+        # (never publisher-id:<id>, which kista removed), as whoami and the publication's answer name it
+        p = os.path.join(self.dir, "myext.duckdb_extension")
+        extension(p)
+        W, B = "/api/v1/tenants/acme/whoami", "/api/v1/tenants/acme/catalogue/extensions/myext/builds"
+        M = "/api/v1/tenants/acme/catalogue/%s/extensions/myext/meta"
+        Fake.whoami = publisher_whoami(publishers=[{"publisher": "geo-ci", "id": "p9"}])
         Fake.build = {"state": "available", "source": "publisher:geo-ci", "publisher_id": "p9", "placed": []}
         self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo"])[0], 0)
         self.assertEqual([path for path, *_ in Fake.requests], [W, M % "publisher:geo-ci", B] + [M % "publisher:geo-ci"] * 2)
-        # a channel's publication (deprecated) answers no source: whoami's, retried when kista is busy
-        Fake.requests, Fake.whoami = [], {"publishers": [{"publisher": "ci", "id": "p1"}]}
-        Fake.answers, Fake.retry_after = [(429, "rate-limited"), 503, 200], "4"
-        self.sleeps[:] = []
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.run_main(p, where=("--channel", "prod"), extra=["--entry-summary", "Geo2"])[0], 0)
-        self.assertEqual([path for path, *_ in Fake.requests],
-                         [W] * 3 + [M % "publisher:ci", "/api/v1/tenants/acme/channels/prod/extensions/myext/releases"]
-                         + [M % "publisher:ci"] * 2)
-        self.assertEqual(self.sleeps, [4, 4])
+        # an answer naming no source: whoami's publisher
+        Fake.requests, Fake.build = [], {"state": "available", "placed": []}
+        self.assertEqual(self.run_main(p, extra=["--entry-summary", "Geo2"])[0], 0)
+        self.assertEqual([path for path, *_ in Fake.requests], [W, M % "publisher:geo-ci", B] + [M % "publisher:geo-ci"] * 2)
         # a key is one publisher's (kista: a fingerprint is unique in a tenant); a whoami naming none, or
         # several, names no entry: refused before any upload
         for pubs, says in [([{"id": "p1"}], "the key names no publisher"),
                            ([{"publisher": "b", "id": "p2"}, {"publisher": "a", "id": "p1"}], "the key names several publishers (a, b)")]:
-            Fake.requests, Fake.whoami = [], {"publishers": pubs}
+            Fake.requests, Fake.whoami = [], publisher_whoami(publishers=pubs)
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 code, summary = self.run_main(p, extra=["--entry-summary", "Geo3"])
@@ -984,7 +1008,7 @@ class Test(unittest.TestCase):
     def test_stale_bounded_by_time(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
-        Fake.build = {"source": "publisher:ci"}
+        Fake.build = {"source": "tenant:acme"}
         # another writer's clock is 100 s ahead: kista takes a signed request for five minutes, so the
         # script waits for it up to then, and names both clocks when it gives up
         ahead = (kista_publish.datetime.datetime.now(kista_publish.datetime.timezone.utc)
@@ -1003,12 +1027,11 @@ class Test(unittest.TestCase):
         self.assertEqual(self.sleeps, [1] * kista_publish.STALE_TRIES)
 
     def test_check_names_the_extension(self):
-        os.environ["KISTA_PUBLISHER_KEY"] = self.key
-
-        def check(grants, *extra):
-            Fake.whoami = {"publishers": [{"id": "p1"}], "grants": grants}
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                return kista_publish.main(["--url", self.url, "--tenant", "acme", "--catalogue", "--name", "myext", "--check", *extra])
+        # a kista before its spec 0053 phase 5a-3: the publisher's grant reaches the name (a key of
+        # the tenant's publishes any name: test_check)
+        def check(grants):
+            Fake.whoami = publisher_whoami(publishers=[{"id": "p1"}], grants=grants)
+            return self.check_main("--name", "myext")[0]
         self.assertEqual(check([{"verbs": ["publish"], "extension": "myext"}]), 0)
         self.assertEqual(check([{"verbs": ["publish"], "extension_group": "ours"}]), 0)  # its members are not shown
         self.assertEqual(check([{"verbs": ["publish"], "extension": "other"}]), 1)
@@ -1040,7 +1063,7 @@ class Test(unittest.TestCase):
         self.assertIn("| myext | 1.2.0 | linux_arm64 | failed: myext 1.2.0 linux_arm64: kista answered 429 (catalogue-full)", summary)
         self.assertIn("| myext | 1.2.0 | osx_arm64 | not sent: kista has no room", summary)
 
-    def test_dry_run_catalogue(self):
+    def test_dry_run_metadata(self):
         p = os.path.join(self.dir, "myext.duckdb_extension")
         extension(p)
         icon, _ = self.icon()
@@ -1048,8 +1071,7 @@ class Test(unittest.TestCase):
         os.environ["KISTA_PUBLISHER_KEY"] = self.key
         summary = os.path.join(self.dir, "summary.md")
         with contextlib.redirect_stdout(out):
-            code = kista_publish.main(["--url", self.url, "--tenant", "acme", "--catalogue", "--summary", summary, "--dry-run",
-                                       "--icon", icon, p])
+            code = kista_publish.main(["--url", self.url, "--tenant", "acme", "--summary", summary, "--dry-run", "--icon", icon, p])
         self.assertEqual((code, Fake.requests), (0, []))
         self.assertIn("path /api/v1/tenants/acme/catalogue/extensions/myext/builds?", out.getvalue())
         with open(summary) as f:
